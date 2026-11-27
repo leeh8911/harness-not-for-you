@@ -12,7 +12,7 @@ Produce documents that a human reader can understand and act on immediately—wi
 
 ## 1. Korean Prose & Clarity Rules
 
-- Write natural, direct Korean while keeping established technical terms in English (`worktree`, `pipeline`, `AMCL`, `MCP`, etc.).
+- Follow [fluent-korean](../fluent-korean/SKILL.md) for sentence-level Korean quality (complete sentences, preserved particles/endings, no unnecessary metaphors or em dashes) while keeping established technical terms in English (`worktree`, `pipeline`, `AMCL`, `MCP`, etc.).
 - Put the **conclusion and core evidence first**, followed by the technical detail needed for decisions.
 - Never replace requested detail with a high-level summary. Simplify jargon when asked, but **preserve technical precision, units, timestamps, coordinates, and conditions**.
 - Explicitly separate **confirmed facts**, **inferences**, and **unknowns**.
