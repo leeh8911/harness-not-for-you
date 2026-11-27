@@ -4,14 +4,21 @@ This repository is the **Single Source of Truth (SSOT)** for the user's personal
 
 ## Commands First
 
+- One-shot bootstrap from Git URL: `python scripts/bootstrap.py --apply --backup`
 - Verify repo integrity & secret hygiene: `python scripts/verify.py`
 - Run unit tests: `python -m unittest discover -s tests -v`
 - Preview sync plan (no writes): `python scripts/sync.py --dry-run`
 - Apply sync with backup: `python scripts/sync.py --apply --backup`
+- Propose harness edit as Branch + VERSION bump + PR/MR: `python scripts/propose.py --topic "<slug>" --title "<title>"`
+- Force immediate remote version check & auto-sync: `python hooks/core/auto_sync.py --force`
 
 *(On Windows, if `python` points to the Microsoft Store stub, use `py -3` or a real Python 3.11+ binary; on WSL/Linux, use `python3`.)*
 
-## When Asked to Set Up / Sync a Machine
+## When Asked to Set Up / Update / Share Harness Changes
+
+1. **Bootstrap from Git URL alone**: If given only `https://github.com/leeh8911/harness-not-for-you.git`, clone to `~/.harness-not-for-you`, read `SETUP.md`, run `--dry-run`, confirm scope, then run `--apply --backup`.
+2. **Proposing changes (Branch + PR/MR)**: Never commit edits directly to `main`. After user-requested edits, run `scripts/propose.py --topic <slug> --title "<title>"` which creates `harness/<slug>-<timestamp>`, bumps `VERSION`, passes `verify.py` + unit tests, commits, pushes, and opens a PR/MR (or prints the one-click compare URL).
+3. **Auto-Sync on Version Bump**: Installed `SessionStart` / `UserPromptSubmit` hooks run `hooks/core/auto_sync.py` (throttled via `~/.agent-harness/state.json`). When `origin/main`'s `VERSION` is newer and the local repo is clean on `main`, it fast-forward pulls and re-runs `sync.py --apply --backup` automatically.
 
 Read `SETUP.md` and follow its exact sequence:
 1. Inspect the host environment (OS, available Python 3.11+, installed agent config directories, T3 workflows directory).

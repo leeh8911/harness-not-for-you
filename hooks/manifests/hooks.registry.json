@@ -1,7 +1,15 @@
 {
   "schema_version": 1,
-  "description": "Canonical static P0 hooks rendered by scripts/sync.py into Claude, Codex, Gemini CLI, and Antigravity formats.",
+  "description": "Canonical static hooks rendered by scripts/sync.py into Claude, Codex, Gemini CLI, and Antigravity formats.",
   "hooks": [
+    {
+      "id": "agent-harness-auto-sync",
+      "script": "auto_sync.py",
+      "phase": "session_start",
+      "fail_closed": false,
+      "timeout_sec": 12,
+      "matchers": {}
+    },
     {
       "id": "agent-harness-secret-guard",
       "script": "secret_guard.py",

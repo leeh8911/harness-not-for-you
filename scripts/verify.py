@@ -30,7 +30,15 @@ SKIP_SECRET_SCAN = {
 def verify_repo() -> list[str]:
     errors: list[str] = []
 
-    # 1. Instruction line budgets
+    # 1. VERSION & Instruction line budgets
+    ver_path = REPO_ROOT / "VERSION"
+    if not ver_path.exists():
+        errors.append("Missing VERSION file at repo root")
+    else:
+        ver_txt = ver_path.read_text(encoding="utf-8").strip()
+        if not re.match(r"^\d+\.\d+\.\d+$", ver_txt):
+            errors.append(f"Invalid SemVer in VERSION: {ver_txt!r}")
+
     base_path = REPO_ROOT / "instructions" / "base.md"
     base_lines = base_path.read_text(encoding="utf-8").splitlines()
     if len(base_lines) > 60:

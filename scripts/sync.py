@@ -11,7 +11,9 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
+import time
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -217,9 +219,9 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
 
     # Claude (~/.claude/settings.json) & Codex (~/.codex/hooks.json) & Gemini (~/.gemini/settings.json)
     event_map = {
-        "claude": {"pre_tool": "PreToolUse", "stop": "Stop"},
-        "codex": {"pre_tool": "PreToolUse", "stop": "Stop"},
-        "gemini": {"pre_tool": "BeforeTool", "stop": "Stop"},
+        "claude": {"session_start": "SessionStart", "pre_tool": "PreToolUse", "stop": "Stop"},
+        "codex": {"session_start": "UserPromptSubmit", "pre_tool": "PreToolUse", "stop": "Stop"},
+        "gemini": {"session_start": "SessionStart", "pre_tool": "BeforeTool", "stop": "Stop"},
     }
     target_paths = {
         "claude": planner.home / ".claude" / "settings.json",
@@ -281,7 +283,13 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
         for hdef in hook_defs:
             hid = hdef["id"]
             script_path = hooks_dst / hdef["script"]
-            if hdef["phase"] == "pre_tool":
+            if hdef["phase"] == "session_start":
+                cmd = _hook_cmd(planner.python_bin, script_path, "antigravity", "SessionStart")
+                ag_data[hid] = {
+                    "enabled": True,
+                    "SessionStart": [{"type": "command", "command": cmd, "timeout": hdef.get("timeout_sec", 12)}],
+                }
+            elif hdef["phase"] == "pre_tool":
                 cmd = _hook_cmd(planner.python_bin, script_path, "antigravity", "PreToolUse")
                 ag_data[hid] = {
                     "enabled": True,
@@ -408,6 +416,39 @@ def sync_workflows(planner: SyncPlanner, agents: set[str]) -> None:
         planner.write_text(t3_wf_dir / ts_file.name, rendered, f"workflow:{ts_file.name}")
 
 
+def _git_output(*args: str) -> str:
+    try:
+        res = subprocess.run(["git", *args], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=5, check=False)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def write_harness_state(planner: SyncPlanner, agents_arg: str, components_arg: str) -> None:
+    ver_file = REPO_ROOT / "VERSION"
+    version = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else "0.1.0"
+    state_path = planner.home / ".agent-harness" / "state.json"
+    existing = _read_json_safe(state_path)
+    core_fields = {
+        "repo_dir": str(REPO_ROOT),
+        "remote_url": _git_output("remote", "get-url", "origin") or existing.get("remote_url", ""),
+        "synced_version": version,
+        "synced_sha": _git_output("rev-parse", "HEAD") or existing.get("synced_sha", ""),
+        "agents": agents_arg,
+        "components": components_arg,
+        "python_bin": planner.python_bin,
+        "auto_sync_ttl_sec": int(existing.get("auto_sync_ttl_sec", 300)),
+    }
+    unchanged_core = all(existing.get(k) == v for k, v in core_fields.items())
+    last_checked = existing.get("last_checked_at") if (unchanged_core and existing.get("last_checked_at")) else time.time()
+    state = {**core_fields, "last_checked_at": last_checked}
+    planner.write_text(
+        state_path,
+        json.dumps(state, indent=2, ensure_ascii=False) + "\n",
+        "state:agent-harness",
+    )
+
+
 def parse_csv_choice(val: str, allowed: tuple[str, ...]) -> set[str]:
     if val.strip().lower() == "all":
         return set(allowed)
@@ -454,6 +495,8 @@ def main() -> int:
         sync_mcp(planner, agents)
     if "workflows" in components:
         sync_workflows(planner, agents)
+
+    write_harness_state(planner, args.agents, args.only)
 
     mode_label = "APPLY" if apply else "DRY-RUN"
     print(f"=== agent-harness sync ({mode_label}) | home={home} ===")

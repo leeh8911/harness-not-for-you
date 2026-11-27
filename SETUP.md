@@ -4,6 +4,17 @@
 
 ---
 
+## 0. Git 주소만으로 시작할 때 (클론 전)
+
+사용자가 저장소 URL(`https://github.com/leeh8911/harness-not-for-you.git`)만 제공한 경우:
+```bash
+git clone https://github.com/leeh8911/harness-not-for-you.git ~/.harness-not-for-you
+cd ~/.harness-not-for-you
+```
+이후 아래 1~4단계를 그대로 진행합니다. (`sync.py --apply`가 `~/.agent-harness/state.json`에 저장소 경로와 현재 `VERSION`을 기록해 이후 자동 동기화가 동작합니다.)
+
+---
+
 ## 1. 사전 환경 확인 (읽기 전용)
 
 다음 항목을 확인하고 사용자에게 요약합니다.
@@ -69,6 +80,17 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## 5. 롤백 방법
+## 5. 수정 공유 (브랜치 + PR/MR) 및 자동 동기화
+
+- **하네스 수정 공유**: 사용자가 하네스 변경을 지시하면 원본 저장소(`~/.agent-harness/state.json`의 `repo_dir`)에서 수정한 뒤 아래 명령으로 브랜치·버전 증가·검증·PR/MR을 생성합니다.
+  ```bash
+  python3 scripts/propose.py --topic "<slug>" --title "<변경 요약>"
+  ```
+- **버전 상승 시 자동 동기화**: `SessionStart` / `UserPromptSubmit`에 등록된 `auto_sync.py`가 `origin/main`의 `VERSION` 상승을 감지하면 로컬이 `main` clean 상태일 때 자동으로 `git pull --ff-only` 후 `sync.py --apply --backup`을 실행합니다.
+  - 즉시 수동 확인: `python3 ~/.agent-harness/hooks/auto_sync.py --force`
+
+---
+
+## 6. 롤백 방법
 
 문제가 발생하면 백업 디렉터리에서 복원하거나, 지침 파일의 `BEGIN/END AGENT-HARNESS MANAGED` 블록만 제거하면 즉시 원복됩니다.
