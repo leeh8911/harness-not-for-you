@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "description": "Declarative native plugin inventory per provider. Install via each provider's native CLI/TUI rather than cross-converting plugin runtimes.",
+  "claude": {
+    "marketplace": "claude-plugins-official",
+    "recommended": [
+      {
+        "name": "security-guidance",
+        "install": "/plugin install security-guidance@claude-plugins-official",
+        "purpose": "Diff-based vulnerability and secret detection."
+      },
+      {
+        "name": "code-simplifier",
+        "install": "/plugin install code-simplifier@claude-plugins-official",
+        "purpose": "Behavior-preserving readability refactoring."
+      },
+      {
+        "name": "context7",
+        "install": "/plugin install context7@claude-plugins-official",
+        "purpose": "Up-to-date framework/library docs lookup."
+      }
+    ],
+    "optional": [
+      {
+        "name": "superpowers",
+        "install": "/plugin install superpowers@claude-plugins-official",
+        "purpose": "Optional full TDD/brainstorming suite (overlap check required against agent-harness skills)."
+      }
+    ]
+  },
+  "codex": {
+    "marketplace": "openai-primary-runtime / openai-bundled",
+    "recommended": [
+      {
+        "name": "documents / pdf / spreadsheets / presentations",
+        "source": "openai-primary-runtime",
+        "purpose": "Office deliverable creation and inspection."
+      },
+      {
+        "name": "browser / computer-use / visualize",
+        "source": "openai-bundled",
+        "purpose": "Visual verification, PPTX/NAS inspection, and charts."
+      }
+    ]
+  },
+  "antigravity": {
+    "marketplace": "antigravity-marketplace",
+    "recommended": [
+      {
+        "name": "chrome-devtools",
+        "install": "agy plugin install chrome-devtools",
+        "purpose": "Opt-in browser/DOM/console debugging."
+      }
+    ],
+    "optional": [
+      {
+        "name": "google-cloud-developer",
+        "install": "agy plugin install google-cloud-developer",
+        "purpose": "Only when working with GCP/gcloud projects."
+      }
+    ]
+  }
+}

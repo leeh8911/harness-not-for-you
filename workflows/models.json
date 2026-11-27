@@ -1,0 +1,27 @@
+{
+  "codexSol": {
+    "instanceId": "codex",
+    "model": "gpt-6.2-sol",
+    "options": [{ "id": "reasoningEffort", "value": "medium" }]
+  },
+  "codexAstra": {
+    "instanceId": "codex",
+    "model": "gpt-6.2-astra",
+    "options": [{ "id": "reasoningEffort", "value": "high" }]
+  },
+  "claudeOpus": {
+    "instanceId": "claudeAgent",
+    "model": "claude-opus-5-5",
+    "options": [{ "id": "effort", "value": "high" }]
+  },
+  "claudeSonnet": {
+    "instanceId": "claudeAgent",
+    "model": "claude-sonnet-5-5",
+    "options": [{ "id": "effort", "value": "high" }]
+  },
+  "geminiNeon": {
+    "instanceId": "antigravity",
+    "model": "gemini-4-neon",
+    "options": [{ "id": "thought_level", "value": "high" }]
+  }
+}

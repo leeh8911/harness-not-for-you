@@ -1,0 +1,171 @@
+const { workflow, agent, title, tags } = T3;
+
+/* @models-start */
+const MODELS = {
+  codexSol: {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [{ id: "reasoningEffort", value: "medium" }],
+  },
+  codexAstra: {
+    instanceId: "codex",
+    model: "gpt-6.2-astra",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  },
+  claudeOpus: {
+    instanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    options: [{ id: "effort", value: "high" }],
+  },
+  claudeSonnet: {
+    instanceId: "claudeAgent",
+    model: "claude-sonnet-5-5",
+    options: [{ id: "effort", value: "high" }],
+  },
+  geminiNeon: {
+    instanceId: "antigravity",
+    model: "gemini-4-neon",
+    options: [{ id: "thought_level", value: "high" }],
+  },
+};
+/* @models-end */
+
+const Payload = Schema.Struct({
+  project: Schema.String,
+  subject: Schema.String,
+  context: Schema.optional(Schema.String),
+  focusAreas: Schema.optional(Schema.Array(Schema.String)),
+  includeGemini: Schema.optional(Schema.Boolean),
+});
+
+const ReviewerOpinion = Schema.Struct({
+  reviewer: Schema.String,
+  verdict: Schema.Literals(["approve", "approve-with-changes", "revise", "reject"]),
+  summary: Schema.String,
+  criticalRisks: Schema.Array(Schema.String),
+  missingGaps: Schema.Array(Schema.String),
+  unsupportedRestrictions: Schema.Array(Schema.String),
+  recommendations: Schema.Array(Schema.String),
+  evidencePaths: Schema.Array(Schema.String),
+});
+
+const Disagreement = Schema.Struct({
+  topic: Schema.String,
+  positions: Schema.Array(Schema.String),
+  resolutionEvidence: Schema.String,
+});
+
+const CrossReviewResult = Schema.Struct({
+  consensus: Schema.Array(Schema.String),
+  disagreements: Schema.Array(Disagreement),
+  actionableNextSteps: Schema.Array(Schema.String),
+  openDecisionsForUser: Schema.Array(Schema.String),
+  reviewerSummaries: Schema.Array(Schema.String),
+});
+
+workflow(
+  "cross-review",
+  {
+    version: 1,
+    payload: Payload,
+    returns: CrossReviewResult,
+    concurrency: 2,
+  },
+  Effect.fn(function* (payload) {
+    yield* title(`Cross-Review: ${payload.subject.slice(0, 60)}`);
+    yield* tags(["cross-review", "multi-model", "read-only"]);
+
+    const focusBlock =
+      payload.focusAreas && payload.focusAreas.length > 0
+        ? `\n집중 검토 항목:\n${payload.focusAreas.map((f) => `- ${f}`).join("\n")}\n`
+        : "";
+    const ctxBlock = payload.context ? `\n추가 맥락:\n${payload.context}\n` : "";
+
+    const sharedBrief = (reviewerLabel: string) =>
+      `당신은 독립 블라인드 리뷰어(${reviewerLabel})입니다. **반드시 read-only로 동작하며 어떤 파일도 수정하지 마세요.**\n\n` +
+      `검토 대상:\n${payload.subject}\n` +
+      focusBlock +
+      ctxBlock +
+      `\n검토 기준:\n` +
+      `1. 확인한 코드·설정·근거를 바탕으로 핵심 리스크(criticalRisks)와 누락된 설계 빈틈(missingGaps)을 찾으세요.\n` +
+      `2. 근거 없는 임의 제약·임계값·방어코드(unsupportedRestrictions)가 있다면 지적하세요.\n` +
+      `3. 확인된 사실과 추론을 구분하고, 참고한 파일/경로를 evidencePaths에 남기세요.\n` +
+      `4. 다른 리뷰어의 결론을 추측하지 말고 독립적으로 판단하세요.`;
+
+    const claudeTask = agent("review-claude-opus", {
+      project: payload.project,
+      model: MODELS.claudeOpus,
+      workspace: { type: "root" },
+      runtimeMode: "auto",
+      title: "1-A. 독립 리뷰 (Claude Opus 5.5)",
+      timeout: "25 minutes",
+      returns: ReviewerOpinion,
+      brief: sharedBrief("Claude Opus 5.5"),
+    });
+
+    const codexTask = agent("review-codex-astra", {
+      project: payload.project,
+      model: MODELS.codexAstra,
+      workspace: { type: "root" },
+      runtimeMode: "auto",
+      title: "1-B. 독립 리뷰 (GPT-6.2-Astra)",
+      timeout: "25 minutes",
+      returns: ReviewerOpinion,
+      brief: sharedBrief("GPT-6.2-Astra"),
+    });
+
+    const runGemini = payload.includeGemini ?? true;
+    const reviews = runGemini
+      ? yield* Effect.all(
+          [
+            claudeTask,
+            codexTask,
+            agent("review-gemini-neon", {
+              project: payload.project,
+              model: MODELS.geminiNeon,
+              workspace: { type: "root" },
+              runtimeMode: "auto",
+              title: "1-C. 독립 리뷰 (Gemini 4 Neon)",
+              timeout: "25 minutes",
+              returns: ReviewerOpinion,
+              brief: sharedBrief("Gemini 4 Neon"),
+            }),
+          ],
+          { concurrency: "unbounded" },
+        )
+      : yield* Effect.all([claudeTask, codexTask], { concurrency: "unbounded" });
+
+    const serializedOpinions = reviews
+      .map(
+        (r) =>
+          `## ${r.value.reviewer} (${r.value.verdict})\n` +
+          `요약: ${r.value.summary}\n` +
+          `리스크: ${r.value.criticalRisks.join(" | ") || "없음"}\n` +
+          `빈틈: ${r.value.missingGaps.join(" | ") || "없음"}\n` +
+          `근거 없는 제약: ${r.value.unsupportedRestrictions.join(" | ") || "없음"}\n` +
+          `권고: ${r.value.recommendations.join(" | ") || "없음"}\n` +
+          `근거 경로: ${r.value.evidencePaths.join(", ") || "없음"}`,
+      )
+      .join("\n\n");
+
+    const synthesis = yield* agent("synthesize-cross-review", {
+      project: payload.project,
+      model: MODELS.claudeOpus,
+      workspace: { type: "root" },
+      runtimeMode: "auto",
+      title: "2. 합의점·이견 종합 (Claude Opus 5.5)",
+      timeout: "15 minutes",
+      returns: CrossReviewResult,
+      brief:
+        `서로 다른 모델이 블라인드로 제출한 독립 리뷰 결과를 종합하세요. **read-only이며 파일을 수정하지 마세요.**\n\n` +
+        `원래 검토 대상:\n${payload.subject}\n\n` +
+        `리뷰어 제출 결과:\n${serializedOpinions}\n\n` +
+        `작성 규칙:\n` +
+        `1. 다수결로 이견을 덮지 말고, 의견이 갈린 지점(disagreements)과 이를 가르는 근거(resolutionEvidence)를 명시하세요.\n` +
+        `2. 사용자 결정이 필요한 항목(openDecisionsForUser)과 바로 실행 가능한 조치(actionableNextSteps)를 구분하세요.\n` +
+        `3. 모든 항목은 간결하고 자연스러운 한국어로 작성하세요.`,
+    });
+
+    return synthesis.value;
+  }),
+);

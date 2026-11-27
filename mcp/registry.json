@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "description": "Minimal global MCP registry. Secrets MUST use ${ENV_VAR} placeholders; never commit credentials.",
+  "servers": {
+    "context7": {
+      "enabled": true,
+      "targets": ["claude", "codex", "gemini", "antigravity"],
+      "transport": "http",
+      "url": "https://mcp.context7.com/mcp",
+      "notes": "Lightweight (~1k tokens) up-to-date official library documentation grounding."
+    },
+    "gitlab": {
+      "enabled": false,
+      "targets": ["claude", "gemini", "antigravity"],
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-gitlab"],
+      "env": {
+        "GITLAB_PERSONAL_ACCESS_TOKEN": "${GITLAB_PERSONAL_ACCESS_TOKEN}",
+        "GITLAB_API_URL": "${GITLAB_API_URL}"
+      },
+      "notes": "Enable after setting GITLAB_PERSONAL_ACCESS_TOKEN & GITLAB_API_URL, or prefer glab CLI + gitlab-mr-flow skill to save context tokens. Codex uses native GitLab app connector."
+    },
+    "notion": {
+      "enabled": false,
+      "targets": ["claude", "gemini", "antigravity"],
+      "transport": "http",
+      "url": "https://mcp.notion.com/mcp",
+      "notes": "Enable for remote Notion OAuth access across non-Codex agents. Codex uses native Notion app connector."
+    }
+  },
+  "opt_in_only_guidance": {
+    "lsp_mcp": "Do not load globally; enable per-project only for large C++/Python refactoring.",
+    "github_mcp": "Prefer gh CLI over GitHub MCP (~11k token schema overhead).",
+    "playwright_mcp": "Prefer playwright-cli / agent-browser during coding; use chrome-devtools-mcp only for dedicated UI debugging sessions."
+  }
+}

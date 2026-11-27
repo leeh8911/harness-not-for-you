@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "description": "Canonical static P0 hooks rendered by scripts/sync.py into Claude, Codex, Gemini CLI, and Antigravity formats.",
+  "hooks": [
+    {
+      "id": "agent-harness-secret-guard",
+      "script": "secret_guard.py",
+      "phase": "pre_tool",
+      "fail_closed": true,
+      "timeout_sec": 10,
+      "matchers": {
+        "claude": "Bash|Write|Edit|MultiEdit|mcp__.*",
+        "codex": "Bash|exec|apply_patch|mcp__.*",
+        "gemini": "write_file|replace|run_shell_command",
+        "antigravity": "run_command|write_file|edit_file|mcp_.*"
+      }
+    },
+    {
+      "id": "agent-harness-risky-ops-guard",
+      "script": "risky_ops_guard.py",
+      "phase": "pre_tool",
+      "fail_closed": true,
+      "timeout_sec": 10,
+      "matchers": {
+        "claude": "Bash",
+        "codex": "Bash|exec|exec_command",
+        "gemini": "run_shell_command",
+        "antigravity": "run_command"
+      }
+    },
+    {
+      "id": "agent-harness-constraint-diff-gate",
+      "script": "constraint_diff_gate.py",
+      "phase": "stop",
+      "fail_closed": false,
+      "timeout_sec": 10,
+      "matchers": {}
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+# Local / runtime artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp
+.env
+.env.*
+!.env.example
+.sync-backups/
+*.local.json
+*.local.md
