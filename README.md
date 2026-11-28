@@ -20,7 +20,8 @@ harness-not-for-you/
 ├── instructions/
 │   ├── base.md                # 3사 공통 전역 지침 (~45줄)
 │   └── overlays/              # 에이전트별 얇은 오버레이 (claude / codex / gemini)
-├── skills/                    # 3사 공통 핵심 스킬 8종 (핵심 6 + 워크플로우 런처 2)
+├── skills/                    # 3사 공통 핵심 스킬 9종 (핵심 7 + 워크플로우 런처 2)
+│   ├── fluent-korean/         # 의미가 명확한 완결된 한국어 문장 작성 기준 (MIT upstream 포함)
 │   ├── design-gap-check/      # 설계 빈틈 탐색 + 근거 없는 제약 차단
 │   ├── root-cause-debug/      # 가설 → 증거 → 근본 원인 → 실사용 경로 검증
 │   ├── human-deliverable/     # 자연스러운 한국어 보고서 · 문서 · PPT 안전 편집
