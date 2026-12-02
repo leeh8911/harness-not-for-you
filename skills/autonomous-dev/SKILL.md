@@ -13,6 +13,7 @@ Run a structured, multi-model, TDD-first development pipeline that separates des
 ## Execution Mode Selection
 
 - **Mode A — In-Thread Orchestration (Default)**: Run directly in the current thread using `orchestrator_capabilities` + `delegate_task`, preserving 100% of active conversation context. Never poll running delegates.
+  - When calling `delegate_task`, set `role` strictly to one of the 6 allowed enum values: `research` (Stage 0 triage), `design` (Stage 1A planning), `review` (Stage 1B design review & Stage 3 verification), `test` (TDD RED), `implementation` (TDD GREEN/REFACTOR), or `general`. Never pass custom strings such as `developer` or `implementer`.
 - **Mode B — Durable T3 Workflow**: Use ONLY when the user asks to run in the background, overnight, or via T3 Workflows:
   - Windows: `& "$env:USERPROFILE\.t3\bin\t3.cmd" workflow start autonomous-dev --key "<unique-key>" --input '<json>'`
   - WSL/Linux: `$(ls -1 ~/.t3/wsl-runtime/*/t3 | head -n 1) workflow start autonomous-dev --key "<unique-key>" --input '<json>'`

@@ -12,7 +12,7 @@ Prevent single-model confirmation bias by collecting independent assessments fro
 
 ## Execution Modes
 
-- **Mode A — In-Thread (Default)**: Call `orchestrator_capabilities` once, then launch 2–3 read-only delegates in parallel via `delegate_task` using different providers (e.g., Claude Opus + Codex Astra + Gemini Neon). Do not share one reviewer's conclusions with another during the blind pass.
+- **Mode A — In-Thread (Default)**: Call `orchestrator_capabilities` once, then launch 2–3 read-only delegates in parallel via `delegate_task` (`role: "review"` — valid enum values are `implementation`, `research`, `review`, `design`, `test`, `general`) using different providers (e.g., Claude Opus + Codex Astra + Gemini Neon). Do not share one reviewer's conclusions with another during the blind pass.
 - **Mode B — Durable T3 Workflow**: When the user asks to run in the background or via T3 Workflows:
   - Windows: `& "$env:USERPROFILE\.t3\bin\t3.cmd" workflow start cross-review --key "<unique-key>" --input '<json>'`
   - WSL/Linux: `$(ls -1 ~/.t3/wsl-runtime/*/t3 | head -n 1) workflow start cross-review --key "<unique-key>" --input '<json>'`
