@@ -33,6 +33,8 @@ const MODELS = {
 const RiskLevel = Schema.Literals(["standard", "high-risk"]);
 const ScopeLevel = Schema.Literals(["local", "cross-module"]);
 const SpecClarity = Schema.Literals(["clear", "ambiguous"]);
+const PlannerChoice = Schema.Literals(["auto", "codexSol", "codexAstra", "claudeOpus", "geminiNeon"]);
+const DesignReviewChoice = Schema.Literals(["auto", "claude", "gemini", "both"]);
 
 const Payload = Schema.Struct({
   project: Schema.String,
@@ -42,6 +44,8 @@ const Payload = Schema.Struct({
   riskLevel: Schema.optional(RiskLevel),
   scope: Schema.optional(ScopeLevel),
   specClarity: Schema.optional(SpecClarity),
+  planner: Schema.optional(PlannerChoice),
+  designReview: Schema.optional(DesignReviewChoice),
   autoApprovePlan: Schema.optional(Schema.Boolean),
   maxFixRounds: Schema.optional(Schema.Number),
 });
@@ -53,6 +57,7 @@ const TriageResult = Schema.Struct({
   scopeReasons: Schema.Array(Schema.String),
   specClarity: SpecClarity,
   introducesNewRestriction: Schema.Boolean,
+  simpleTuningOrCleanup: Schema.Boolean,
   detectedTestCommand: Schema.String,
   relevantFiles: Schema.Array(Schema.String),
   missingConstraints: Schema.Array(Schema.String),
@@ -239,6 +244,16 @@ type FinalPlanValue = {
   definitionOfDone: ReadonlyArray<string>;
 };
 
+type IntentGapAuditValue = {
+  evaluator: string;
+  newlyStoppedCases: ReadonlyArray<NewlyStoppedCaseValue>;
+  unverifiedValues: ReadonlyArray<string>;
+  preserveOrOmitWithoutAsking: ReadonlyArray<string>;
+  verifyFromEvidence: ReadonlyArray<string>;
+  blockingQuestions: ReadonlyArray<BlockingQuestionValue>;
+  summary: string;
+};
+
 type VerificationReportValue = {
   reviewer: string;
   passed: boolean;
@@ -401,14 +416,17 @@ workflow(
         `3. specClarity ("clear" | "ambiguous"):\n` +
         `   - 입출력·기대 동작·예외 기준이 구체적이면 "clear", 해석이 여러 갈래로 갈리거나 ODD·예외·고장 시나리오를 먼저 정의해야 하면 "ambiguous".\n` +
         `4. introducesNewRestriction (boolean):\n` +
-        `   - 새로운 거부(rejection), 정지, 취소, 또는 더 엄격한 기본값/제한을 추가·활성화할 가능성이 있으면 true.`,
+        `   - 새로운 거부(rejection), 정지, 취소, 또는 더 엄격한 기본값/제한을 추가·활성화할 가능성이 있으면 true.\n` +
+        `5. simpleTuningOrCleanup (boolean):\n` +
+        `   - 새로운 제어·상태 머신 로직 없이 파라미터/상수 정리, 단순 수치 튜닝, 단순 코드 정리 수준이면 true.`,
     });
 
     const riskLevel = payload.riskLevel ?? triage.value.riskLevel;
     const scope = payload.scope ?? triage.value.scope;
     const specClarity = payload.specClarity ?? triage.value.specClarity;
+    const simpleTuningOrCleanup = triage.value.simpleTuningOrCleanup;
     const triageSummaryBlock =
-      `트리아지 프로파일: riskLevel=${riskLevel}, scope=${scope}, specClarity=${specClarity}, introducesNewRestriction=${triage.value.introducesNewRestriction}\n` +
+      `트리아지 프로파일: riskLevel=${riskLevel}, scope=${scope}, specClarity=${specClarity}, introducesNewRestriction=${triage.value.introducesNewRestriction}, simpleTuningOrCleanup=${simpleTuningOrCleanup}\n` +
       `- 위험도 근거: ${triage.value.riskReasons.join("; ") || "기본 standard"}\n` +
       `- 범위 근거: ${triage.value.scopeReasons.join("; ") || "단일 모듈"}\n` +
       `- 관련 파일: ${triage.value.relevantFiles.join(", ") || "(설계 단계에서 탐색)"}\n` +
@@ -449,30 +467,54 @@ workflow(
     let plannerProvider: "codex" | "claude" | "gemini" = "codex";
     let designRouteLabel = "";
 
-    if (riskLevel === "standard" && specClarity === "clear" && scope === "local") {
+    const requestedPlanner = payload.planner ?? "auto";
+    const resolvedPlanner: "codexSol" | "codexAstra" | "claudeOpus" | "geminiNeon" =
+      requestedPlanner !== "auto"
+        ? requestedPlanner
+        : riskLevel === "standard" && specClarity === "clear" && simpleTuningOrCleanup
+          ? "codexSol"
+          : "codexAstra";
+
+    if (resolvedPlanner === "codexSol") {
       plannerProvider = "codex";
-      designRouteLabel = "설계: GPT-6.2-Astra (단독)";
+      designRouteLabel = "설계: GPT-6.2-Sol";
+      const res = yield* agent("plan-sol", {
+        project: payload.project,
+        model: MODELS.codexSol,
+        workspace: { type: "root" },
+        runtimeMode: "full-access",
+        title: "1A. 설계·Intent-Gap·TDD 계획 (GPT-6.2-Sol)",
+        timeout: "35 minutes",
+        returns: FinalPlan,
+        brief: `당신은 자율주행 시스템 아키텍트입니다. 파라미터·구조 정리와 Intent-Gap 분석, 검증 시나리오, TDD 계획을 간결하고 정확하게 작성하세요.\n\n${planBriefBase}`,
+      });
+      plan = res.value;
+      planThread = res.thread;
+    } else if (resolvedPlanner === "codexAstra") {
+      plannerProvider = "codex";
+      designRouteLabel =
+        scope === "cross-module" ? "설계: GPT-6.2-Astra (다중 모듈)" : "설계: GPT-6.2-Astra";
       const res = yield* agent("plan-astra", {
         project: payload.project,
         model: MODELS.codexAstra,
         workspace: { type: "root" },
         runtimeMode: "full-access",
-        title: "1. 설계·Intent-Gap·TDD 계획 (GPT-6.2-Astra)",
+        title: "1A. 설계·Intent-Gap·TDD 계획 (GPT-6.2-Astra)",
         timeout: "45 minutes",
         returns: FinalPlan,
-        brief: `당신은 자율주행 시스템 아키텍트입니다. 설계, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
+        brief: `당신은 자율주행 시스템 아키텍트입니다. 설계, 파라미터·계약 경로 추적, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
       });
       plan = res.value;
       planThread = res.thread;
-    } else if (riskLevel === "standard" && specClarity === "clear" && scope === "cross-module") {
+    } else if (resolvedPlanner === "geminiNeon") {
       plannerProvider = "gemini";
-      designRouteLabel = "설계: Gemini 4 Neon (다중 모듈 단독)";
+      designRouteLabel = "설계: Gemini 4 Neon";
       const res = yield* agent("plan-neon", {
         project: payload.project,
         model: MODELS.geminiNeon,
         workspace: { type: "root" },
         runtimeMode: "full-access",
-        title: "1. 다중 모듈 설계·Intent-Gap·TDD 계획 (Gemini 4 Neon)",
+        title: "1A. 다중 모듈 설계·Intent-Gap·TDD 계획 (Gemini 4 Neon)",
         timeout: "45 minutes",
         returns: FinalPlan,
         brief: `당신은 다중 모듈 통합 아키텍트입니다. 넓은 코드베이스 맥락을 통합해 설계, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
@@ -481,206 +523,222 @@ workflow(
       planThread = res.thread;
     } else {
       plannerProvider = "claude";
-      let draftBlock = "";
-      if (scope === "cross-module") {
-        const draft = yield* agent("draft-neon", {
-          project: payload.project,
-          model: MODELS.geminiNeon,
-          workspace: { type: "root" },
-          runtimeMode: "full-access",
-          title: "1-1. 다중 모듈 인터페이스·시나리오 초안 (Gemini 4 Neon)",
-          timeout: "45 minutes",
-          returns: FinalPlan,
-          brief:
-            `당신은 다중 모듈 통합 아키텍트입니다. 여러 패키지/인터페이스 맥락을 통합해 설계, Intent-Gap 초안, ODD 검증 시나리오를 작성하세요.\n\n` +
-            `${planBriefBase}`,
-        });
-        draftBlock =
-          `\n\nGemini 4 Neon 다중 모듈 초안 (비판적으로 검토·보강하세요):\n` +
-          `- 요약: ${draft.value.summary}\n` +
-          `- 아키텍처: ${draft.value.architectureDecisions}\n` +
-          `- 테스트 명령어: ${draft.value.testCommand}\n` +
-          `- 새로 막히는 케이스:\n${formatNewlyStopped(draft.value.newlyStoppedCases)}\n` +
-          `- 차단 질문:\n${formatBlockingQuestions(draft.value.blockingQuestions)}\n` +
-          `- 시나리오:\n${formatScenarios(draft.value.verificationScenarios)}\n` +
-          `- TDD 단위:\n${formatTddUnits(draft.value.tddUnits)}`;
-      }
-
-      const opusPlan = yield* agent("plan-opus", {
+      designRouteLabel = "설계: Claude Opus 5.5";
+      const res = yield* agent("plan-opus", {
         project: payload.project,
         model: MODELS.claudeOpus,
         workspace: { type: "root" },
         runtimeMode: "full-access",
-        title:
-          scope === "cross-module"
-            ? "1-2. 설계·Intent-Gap·TDD 계획 확정 (Claude Opus 5.5)"
-            : "1-1. 설계·Intent-Gap·TDD 계획 확정 (Claude Opus 5.5)",
+        title: "1A. 설계·Intent-Gap·TDD 계획 (Claude Opus 5.5)",
         timeout: "45 minutes",
         returns: FinalPlan,
-        brief:
-          `당신은 자율주행 시니어 아키텍트입니다. 고장 모드, 안전 경계, Intent-Gap, 검증 시나리오와 Red-Green-Refactor TDD 계획을 정교하게 작성하세요.\n\n` +
-          `${planBriefBase}${draftBlock}`,
+        brief: `당신은 자율주행 시니어 아키텍트입니다. 고장 모드, 안전 경계, Intent-Gap, 검증 시나리오와 Red-Green-Refactor TDD 계획을 정교하게 작성하세요.\n\n${planBriefBase}`,
       });
-
-      plan = opusPlan.value;
-      planThread = opusPlan.thread;
-      designRouteLabel =
-        scope === "cross-module"
-          ? "설계: Gemini 4 Neon(초안) → Claude Opus 5.5(확정)"
-          : "설계: Claude Opus 5.5(확정)";
+      plan = res.value;
+      planThread = res.thread;
     }
 
     // =========================================================================
-    // STAGE 1B: 블라인드 독립 Intent-Gap 평가 + 사용자 명확화 루프
-    // 발동 조건: high-risk | ambiguous | 새 제약 도입 | 설계 단계에서 회귀/질문 감지
+    // STAGE 1B: 필수 독립 설계 검수(Claude / Gemini) + Intent-Gap 명확화 루프
+    // 모든 설계는 반드시 설계자와 다른 프로바이더(Claude Opus 5.5 또는 Gemini 4 Neon)의 검수를 거침
     // =========================================================================
-    const needsBlindGapAudit =
-      riskLevel === "high-risk" ||
-      specClarity === "ambiguous" ||
-      triage.value.introducesNewRestriction ||
-      plan.newlyStoppedCases.length > 0 ||
-      plan.blockingQuestions.length > 0;
-
     const deferredUncertainties: Array<string> = [];
     let gapAuditSummary = "";
 
-    const runBlindGapEvaluator = (roundIdx: number, currentPlan: FinalPlanValue, priorAnswers: string) => {
-      // Evaluator MUST be a different provider from the planner
-      const useOpusEval = plannerProvider !== "claude";
-      const evalModel = useOpusEval ? MODELS.claudeOpus : MODELS.codexAstra;
-      const evalLabel = useOpusEval ? "Claude Opus 5.5" : "GPT-6.2-Astra";
-      return agent(`intent-gap-eval-${roundIdx}`, {
-        project: payload.project,
-        model: evalModel,
-        workspace: { type: "root" },
-        runtimeMode: "full-access",
-        title: `1-Gap. 독립 Intent-Gap 블라인드 감사 #${roundIdx + 1} (${evalLabel})`,
-        timeout: "30 minutes",
-        returns: IntentGapAudit,
-        brief:
-          `당신은 설계자와 독립된 블라인드 Intent-Gap 평가자(${evalLabel})입니다.\n` +
-          `**읽기 전용입니다. 파일을 수정하지 마세요.**\n` +
-          `설계자의 확신이나 결론을 그대로 수용하지 말고, 아래 원본 요청과 제안 변경안을 실제 코드베이스/설정과 대조해 독립적으로 도전하세요.\n\n` +
-          `원본 사용자 요청:\n${payload.task}${extraContext}\n\n` +
-          `${triageSummaryBlock}\n` +
-          (priorAnswers ? `이전 사용자 답변:\n${priorAnswers}\n\n` : "") +
-          `제안된 변경안 요약 (결론이 아닌 검토 대상):\n` +
-          `- 요약: ${currentPlan.summary}\n` +
-          `- 아키텍처/변경: ${currentPlan.architectureDecisions}\n` +
-          `- 검증 시나리오:\n${formatScenarios(currentPlan.verificationScenarios)}\n` +
-          `- TDD 단위:\n${formatTddUnits(currentPlan.tddUnits)}\n\n` +
-          `반드시 독립적으로 찾아 반환할 항목:\n` +
-          `1. newlyStoppedCases: 기존에 정상 지원되던 입력/시퀀스 중 제안된 변경·제약·기본값 때문에 새로 거절·정지·변경되는 구체적 경로 (첫 조건, 소유자, 사용자 영향, 근거)\n` +
-          `2. unverifiedValues: 코드나 사용자 요구에 근거 없이 제안된 수치/임계값/기본값\n` +
-          `3. preserveOrOmitWithoutAsking: 사용자에게 묻지 않고 기존 동작을 유지하거나 불필요한 제약을 아예 제거해야 할 항목\n` +
-          `4. verifyFromEvidence: 질문 전에 코드/설정/로그에서 직접 확인해야 할 항목\n` +
-          `5. blockingQuestions: 코드/문맥으로 확정할 수 없고 선택에 따라 결과·동작·범위가 실질적으로 달라져 **반드시 사용자 결정이 필요한 핵심 질문** (최대 5개)\n` +
-          `6. evaluator는 "${evalLabel}"로 반환하세요.`,
-      });
+    const selectDesignReviewers = (): Array<{
+      key: string;
+      model: typeof MODELS.claudeOpus | typeof MODELS.geminiNeon;
+      label: string;
+    }> => {
+      const requested = payload.designReview ?? "auto";
+      const claudeRev = { key: "claude", model: MODELS.claudeOpus, label: "Claude Opus 5.5" };
+      const geminiRev = { key: "gemini", model: MODELS.geminiNeon, label: "Gemini 4 Neon" };
+
+      if (requested === "claude" && plannerProvider !== "claude") return [claudeRev];
+      if (requested === "gemini" && plannerProvider !== "gemini") return [geminiRev];
+      if (requested === "both") {
+        return [claudeRev, geminiRev].filter((r) => r.key !== plannerProvider);
+      }
+
+      // Auto routing: always assign non-overlapping Claude / Gemini reviewer(s)
+      if (plannerProvider === "claude") return [geminiRev];
+      if (plannerProvider === "gemini") return [claudeRev];
+
+      // Planner is Codex (Astra / Sol)
+      const needsBoth =
+        scope === "cross-module" &&
+        (riskLevel === "high-risk" ||
+          specClarity === "ambiguous" ||
+          triage.value.introducesNewRestriction ||
+          plan.newlyStoppedCases.length > 0);
+      if (needsBoth) return [claudeRev, geminiRev];
+      if (scope === "cross-module") return [geminiRev];
+      return [claudeRev];
+    };
+
+    const runDesignReviewers = (roundIdx: number, currentPlan: FinalPlanValue, priorAnswers: string) => {
+      const reviewers = selectDesignReviewers();
+      return Effect.all(
+        reviewers.map((rev) =>
+          agent(`design-review-${rev.key}-${roundIdx}`, {
+            project: payload.project,
+            model: rev.model,
+            workspace: { type: "root" },
+            runtimeMode: "full-access",
+            title: `1B. 독립 설계 검수·Intent-Gap 감사 #${roundIdx + 1} (${rev.label})`,
+            timeout: "30 minutes",
+            returns: IntentGapAudit,
+            brief:
+              `당신은 설계자와 독립된 블라인드 설계 검수자(${rev.label})입니다.\n` +
+              `**읽기 전용입니다. 파일을 수정하지 마세요.**\n` +
+              `설계자의 확신이나 결론을 그대로 수용하지 말고, 아래 원본 요청과 제안 설계안을 실제 코드베이스/설정과 대조해 독립적으로 검수하세요.\n\n` +
+              `원본 사용자 요청:\n${payload.task}${extraContext}\n\n` +
+              `${triageSummaryBlock}\n` +
+              (priorAnswers ? `이전 사용자 답변:\n${priorAnswers}\n\n` : "") +
+              `제안된 설계안 요약 (결론이 아닌 검수 대상):\n` +
+              `- 요약: ${currentPlan.summary}\n` +
+              `- 아키텍처/변경: ${currentPlan.architectureDecisions}\n` +
+              `- 검증 시나리오:\n${formatScenarios(currentPlan.verificationScenarios)}\n` +
+              `- TDD 단위:\n${formatTddUnits(currentPlan.tddUnits)}\n\n` +
+              `반드시 독립적으로 검수해 반환할 항목:\n` +
+              `1. newlyStoppedCases: 기존에 정상 지원되던 입력/시퀀스 중 제안된 변경·제약·기본값 때문에 새로 거절·정지·변경되는 구체적 경로 (첫 조건, 소유자, 사용자 영향, 근거)\n` +
+              `2. unverifiedValues: 코드나 사용자 요구에 근거 없이 제안된 수치/임계값/기본값\n` +
+              `3. preserveOrOmitWithoutAsking: 사용자에게 묻지 않고 기존 동작을 유지하거나 불필요한 제약을 아예 제거해야 할 항목\n` +
+              `4. verifyFromEvidence: 질문 전에 코드/설정/로그에서 직접 확인해야 할 항목\n` +
+              `5. blockingQuestions: 코드/문맥으로 확정할 수 없고 선택에 따라 결과·동작·범위가 실질적으로 달라져 **반드시 사용자 결정이 필요한 핵심 질문** (최대 5개)\n` +
+              `6. evaluator는 "${rev.label}"로 반환하세요.`,
+          }),
+        ),
+        { concurrency: "unbounded" },
+      );
+    };
+
+    const mergeAudits = (audits: ReadonlyArray<{ value: IntentGapAuditValue }>) => {
+      let mergedQuestions: Array<BlockingQuestionValue> = [...plan.blockingQuestions];
+      const mergedStopped: Array<NewlyStoppedCaseValue> = [...plan.newlyStoppedCases];
+      const mergedUnverified: Array<string> = [];
+      const mergedOmit: Array<string> = [];
+      const summaries: Array<string> = [];
+      const labels: Array<string> = [];
+
+      for (const a of audits) {
+        mergedQuestions = mergeBlockingQuestions(mergedQuestions, a.value.blockingQuestions);
+        mergedStopped.push(...a.value.newlyStoppedCases);
+        mergedUnverified.push(...a.value.unverifiedValues);
+        mergedOmit.push(...a.value.preserveOrOmitWithoutAsking);
+        summaries.push(`[${a.value.evaluator}] ${a.value.summary}`);
+        labels.push(a.value.evaluator);
+      }
+
+      return {
+        questions: mergedQuestions,
+        stopped: mergedStopped,
+        unverified: [...new Set(mergedUnverified)],
+        omit: [...new Set(mergedOmit)],
+        summary: summaries.join(" / "),
+        reviewerLabel: labels.join(" + "),
+      };
     };
 
     let accumulatedAnswers = "";
-    if (needsBlindGapAudit) {
-      const audit0 = yield* runBlindGapEvaluator(0, plan, "");
-      gapAuditSummary = `[${audit0.value.evaluator}] ${audit0.value.summary}`;
-      designRouteLabel += ` → ${audit0.value.evaluator}(블라인드 갭 감사)`;
+    const audits0 = yield* runDesignReviewers(0, plan, "");
+    const initialMerged = mergeAudits(audits0);
+    gapAuditSummary = initialMerged.summary;
+    designRouteLabel += ` → ${initialMerged.reviewerLabel}(설계 검수)`;
 
-      // Reconcile findings: never suppress a material issue raised by either side
-      let activeQuestions = mergeBlockingQuestions(plan.blockingQuestions, audit0.value.blockingQuestions);
-      let activeStopped = [...plan.newlyStoppedCases, ...audit0.value.newlyStoppedCases];
-      let activeUnverified = [...audit0.value.unverifiedValues];
-      let activeOmit = [...audit0.value.preserveOrOmitWithoutAsking];
+    let activeQuestions = initialMerged.questions;
+    let activeStopped = initialMerged.stopped;
+    let activeUnverified = initialMerged.unverified;
+    let activeOmit = initialMerged.omit;
+    let activeReviewerLabel = initialMerged.reviewerLabel;
 
-      // If evaluator found things to omit/adjust without asking, or blocking questions exist:
-      for (let gapRound = 0; gapRound < 2; gapRound++) {
-        if (activeQuestions.length === 0) {
-          // Still reconcile evaluator's non-blocking findings (omit unnecessary restrictions, mark unverified values) if any
-          if (activeOmit.length > 0 || activeUnverified.length > 0 || audit0.value.newlyStoppedCases.length > 0) {
-            const reconciled = yield* agent(`reconcile-gap-findings-${gapRound}`, {
-              thread: planThread,
-              timeout: "25 minutes",
-              returns: FinalPlan,
-              brief:
-                `독립 평가자(${audit0.value.evaluator})의 블라인드 감사 결과를 설계에 반영해 FinalPlan을 정교화하세요 (파일 수정 금지).\n\n` +
-                `- 묻지 않고 기존 유지/불필요 제약 제거 대상: ${activeOmit.join("; ") || "없음"}\n` +
-                `- 미검증 수치(제안 상태로 표시, 테스트 기대값에 임의 고정 금지): ${activeUnverified.join("; ") || "없음"}\n` +
-                `- 새로 막히는 케이스:\n${formatNewlyStopped(activeStopped)}\n` +
-                `- 평가자 요약: ${audit0.value.summary}`,
-            });
-            plan = reconciled.value;
-          }
-          break;
-        }
-
-        // Hard Gate: ask user to resolve material blocking gaps (even if autoApprovePlan === true)
-        const clarification = yield* ask(`resolve-gaps-${gapRound}`, {
-          kind: "intent_gap_clarification",
-          title: `[Intent Gap ${activeQuestions.length}건] 구현 전 확인이 필요한 결정사항이 있습니다`,
-          choices: ["answer", "proceed-with-defaults", "stop"],
-          data: {
-            profile: { riskLevel, scope, specClarity },
-            blockingQuestions: activeQuestions,
-            newlyStoppedCases: activeStopped,
-            unverifiedValues: activeUnverified,
-            evaluatorSummary: gapAuditSummary,
-            howToReply:
-              "answer를 선택하고 reason에 질문 번호별 결정(예: '1: Nav2 기존 연결, 2: 정지 유지')을 적어 주세요. proceed-with-defaults는 권장안/가정으로 진행합니다.",
-          },
-          timeout: "3 days",
-        });
-
-        if (Option.isNone(clarification) || clarification.value.choice === "stop") {
-          return yield* stop("설계 전 Intent-Gap 미결정(응답 없음 또는 중단)으로 종료됨");
-        }
-
-        if (clarification.value.choice === "proceed-with-defaults") {
-          for (const q of activeQuestions) {
-            deferredUncertainties.push(
-              `[${q.id}] ${q.question} -> 사용자 위임(권장안 적용: ${q.recommended ?? "기본 관례"})`,
-            );
-          }
-          const deferredPlan = yield* agent(`apply-deferred-gaps-${gapRound}`, {
+    for (let gapRound = 0; gapRound < 2; gapRound++) {
+      if (activeQuestions.length === 0) {
+        if (activeOmit.length > 0 || activeUnverified.length > 0 || activeStopped.length > plan.newlyStoppedCases.length) {
+          const reconciled = yield* agent(`reconcile-gap-findings-${gapRound}`, {
             thread: planThread,
             timeout: "25 minutes",
             returns: FinalPlan,
             brief:
-              `사용자가 미결정 질문에 대해 권장안/합리적 기본값으로 진행하도록 위임했습니다.\n` +
-              `아래 항목들을 decisionRecords에 "user-deferred"로 기록하고, 미검증 수치는 제안(proposal)으로 명시한 뒤 FinalPlan을 업데이트하세요 (파일 수정 금지).\n\n` +
-              `위임된 질문:\n${formatBlockingQuestions(activeQuestions)}`,
+              `독립 설계 검수자(${activeReviewerLabel})의 검수 결과를 설계에 반영해 FinalPlan을 정교화하세요 (파일 수정 금지).\n\n` +
+              `- 묻지 않고 기존 유지/불필요 제약 제거 대상: ${activeOmit.join("; ") || "없음"}\n` +
+              `- 미검증 수치(제안 상태로 표시, 테스트 기대값에 임의 고정 금지): ${activeUnverified.join("; ") || "없음"}\n` +
+              `- 새로 막히는 케이스:\n${formatNewlyStopped(activeStopped)}\n` +
+              `- 검수자 요약: ${gapAuditSummary}`,
           });
-          plan = deferredPlan.value;
-          break;
+          plan = reconciled.value;
         }
+        break;
+      }
 
-        // User answered -> incorporate answers without altering other stated requirements
-        const userAnswerText = clarification.value.reason ?? "";
-        accumulatedAnswers += (accumulatedAnswers ? "\n" : "") + userAnswerText;
+      // Hard Gate: ask user to resolve material blocking gaps (even if autoApprovePlan === true)
+      const clarification = yield* ask(`resolve-gaps-${gapRound}`, {
+        kind: "intent_gap_clarification",
+        title: `[설계 검수 · Intent Gap ${activeQuestions.length}건] 구현 전 확인이 필요한 결정사항이 있습니다`,
+        choices: ["answer", "proceed-with-defaults", "stop"],
+        data: {
+          profile: { riskLevel, scope, specClarity },
+          blockingQuestions: activeQuestions,
+          newlyStoppedCases: activeStopped,
+          unverifiedValues: activeUnverified,
+          evaluatorSummary: gapAuditSummary,
+          howToReply:
+            "answer를 선택하고 reason에 질문 번호별 결정(예: '1: Nav2 기존 연결, 2: 정지 유지')을 적어 주세요. proceed-with-defaults는 권장안/가정으로 진행합니다.",
+        },
+        timeout: "3 days",
+      });
 
-        const updated = yield* agent(`incorporate-gap-answers-${gapRound + 1}`, {
+      if (Option.isNone(clarification) || clarification.value.choice === "stop") {
+        return yield* stop("설계 전 Intent-Gap 미결정(응답 없음 또는 중단)으로 종료됨");
+      }
+
+      if (clarification.value.choice === "proceed-with-defaults") {
+        for (const q of activeQuestions) {
+          deferredUncertainties.push(
+            `[${q.id}] ${q.question} -> 사용자 위임(권장안 적용: ${q.recommended ?? "기본 관례"})`,
+          );
+        }
+        const deferredPlan = yield* agent(`apply-deferred-gaps-${gapRound}`, {
           thread: planThread,
-          timeout: "30 minutes",
+          timeout: "25 minutes",
           returns: FinalPlan,
           brief:
-            `사용자가 아래 Intent-Gap 질문에 답변했습니다. 기존에 명시된 다른 요구사항은 유지하면서 답변만 작업 기록(decisionRecords: "answered")·설계·검증 시나리오·TDD 계획에 정확히 반영하세요 (파일 수정 금지).\n\n` +
-            `질문 목록:\n${formatBlockingQuestions(activeQuestions)}\n\n` +
-            `사용자 답변:\n${userAnswerText}\n\n` +
-            `독립 평가자 참고 사항:\n` +
-            `- 불필요 제약 제거 대상: ${activeOmit.join("; ") || "없음"}\n` +
-            `- 미검증 수치: ${activeUnverified.join("; ") || "없음"}`,
+            `사용자가 미결정 질문에 대해 권장안/합리적 기본값으로 진행하도록 위임했습니다.\n` +
+            `아래 항목들을 decisionRecords에 "user-deferred"로 기록하고, 미검증 수치는 제안(proposal)으로 명시한 뒤 FinalPlan을 업데이트하세요 (파일 수정 금지).\n\n` +
+            `위임된 질문:\n${formatBlockingQuestions(activeQuestions)}`,
         });
-        plan = updated.value;
+        plan = deferredPlan.value;
+        break;
+      }
 
-        // Re-evaluate once if another round remains and answers might open new questions
-        if (gapRound === 0 && (plan.blockingQuestions.length > 0 || riskLevel === "high-risk")) {
-          const reAudit = yield* runBlindGapEvaluator(1, plan, accumulatedAnswers);
-          gapAuditSummary = `[${reAudit.value.evaluator} 재검토] ${reAudit.value.summary}`;
-          activeQuestions = mergeBlockingQuestions(plan.blockingQuestions, reAudit.value.blockingQuestions);
-          activeStopped = [...plan.newlyStoppedCases, ...reAudit.value.newlyStoppedCases];
-          activeUnverified = [...reAudit.value.unverifiedValues];
-          activeOmit = [...reAudit.value.preserveOrOmitWithoutAsking];
-        } else {
-          activeQuestions = [...plan.blockingQuestions];
-        }
+      const userAnswerText = clarification.value.reason ?? "";
+      accumulatedAnswers += (accumulatedAnswers ? "\n" : "") + userAnswerText;
+
+      const updated = yield* agent(`incorporate-gap-answers-${gapRound + 1}`, {
+        thread: planThread,
+        timeout: "30 minutes",
+        returns: FinalPlan,
+        brief:
+          `사용자가 아래 설계 검수·Intent-Gap 질문에 답변했습니다. 기존에 명시된 다른 요구사항은 유지하면서 답변만 작업 기록(decisionRecords: "answered")·설계·검증 시나리오·TDD 계획에 정확히 반영하세요 (파일 수정 금지).\n\n` +
+          `질문 목록:\n${formatBlockingQuestions(activeQuestions)}\n\n` +
+          `사용자 답변:\n${userAnswerText}\n\n` +
+          `독립 검수자 참고 사항:\n` +
+          `- 불필요 제약 제거 대상: ${activeOmit.join("; ") || "없음"}\n` +
+          `- 미검증 수치: ${activeUnverified.join("; ") || "없음"}`,
+      });
+      plan = updated.value;
+
+      if (gapRound === 0 && (plan.blockingQuestions.length > 0 || riskLevel === "high-risk")) {
+        const reAudits = yield* runDesignReviewers(1, plan, accumulatedAnswers);
+        const reMerged = mergeAudits(reAudits);
+        gapAuditSummary = `[재검수] ${reMerged.summary}`;
+        activeQuestions = reMerged.questions;
+        activeStopped = reMerged.stopped;
+        activeUnverified = reMerged.unverified;
+        activeOmit = reMerged.omit;
+        activeReviewerLabel = reMerged.reviewerLabel;
+      } else {
+        activeQuestions = [...plan.blockingQuestions];
       }
     }
 
@@ -703,7 +761,7 @@ workflow(
               scopeReasons: triage.value.scopeReasons,
             },
             designRoute: designRouteLabel,
-            gapAuditSummary: gapAuditSummary || "생략 (standard/clear/no-restriction)",
+            gapAuditSummary: gapAuditSummary || "설계 검수 완료",
             assumptions: plan.assumptions,
             deferredUncertainties,
             newlyStoppedCases: plan.newlyStoppedCases,
