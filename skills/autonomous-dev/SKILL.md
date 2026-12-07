@@ -1,12 +1,12 @@
 ---
 name: autonomous-dev
 description: >-
-  Run the multi-model Autonomous Driving TDD development pipeline (Triage and pre-design intent interview -> Design and independent review -> Red-Green-Refactor TDD -> Independent verification).
+  개발 프로세스를 실행한다. 작업 분류와 의도 확인을 거쳐 설계, 독립 리뷰, 테스트 주도 개발(TDD), 독립 검증을 진행한다.
   Use when the user invokes /autonomous-dev or asks for a full multi-model TDD pipeline with independent cross-verification.
   Do not use for small isolated edits, quick Q&A, or pure document work.
 ---
 
-# Autonomous Driving TDD Pipeline (`/autonomous-dev`)
+# 개발 프로세스 (`/autonomous-dev`)
 
 Run a structured, multi-model, TDD-first development pipeline that separates design, design review, implementation, and verification across providers.
 

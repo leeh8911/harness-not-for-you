@@ -30,7 +30,7 @@ harness-not-for-you/
 │   ├── gitlab-mr-flow/        # GitLab MR 리뷰 코멘트 선확인 + CI trace 요약
 │   ├── robot-field-ops/       # ROS2 / WSL / SSH / 배포망 / 실동작 검증 규약
 │   ├── cross-review/          # 멀티 모델 블라인드 교차 검토 (Mode A / B)
-│   └── autonomous-dev/        # 자율주행 TDD 멀티 모델 파이프라인 (Mode A / B)
+│   └── autonomous-dev/        # 개발 프로세스 (대화형·T3 워크플로우)
 ├── hooks/
 │   ├── core/                  # 결정론적 가드 3종 (secret / risky-ops / constraint-diff)
 │   ├── manifests/             # 에이전트별 훅 매니페스트 원본
@@ -41,7 +41,7 @@ harness-not-for-you/
 │   └── manifest.json          # 에이전트별 네이티브 플러그인 선언 목록
 ├── workflows/
 │   ├── models.json            # T3 워크플로우 공통 모델 라우팅 정의 (SSOT)
-│   ├── autonomous-dev.ts      # T3 Durable: 트리아지·의도 확인 → 설계 → TDD → 독립 검증 → 수정 루프
+│   ├── autonomous-dev.ts      # 개발 프로세스 (트리아지·의도 확인 → 설계 → TDD → 독립 검증 → 수정 루프)
 │   ├── cross-review.ts        # T3 Durable: 멀티 모델 블라인드 교차 검토
 │   └── root-cause-fix.ts      # T3 Durable: 대용량 로그 분석 → 수정 → 독립 검증
 ├── scripts/

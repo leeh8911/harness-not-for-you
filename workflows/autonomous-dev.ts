@@ -539,7 +539,7 @@ const runDevelopmentPass = Effect.fn(
         title: "1A. 설계·Intent-Gap·TDD 계획 (GPT-6.2-Sol)",
         timeout: "35 minutes",
         returns: FinalPlan,
-        brief: `당신은 자율주행 시스템 아키텍트입니다. 파라미터·구조 정리와 Intent-Gap 분석, 검증 시나리오, TDD 계획을 간결하고 정확하게 작성하세요.\n\n${planBriefBase}`,
+        brief: `당신은 소프트웨어 아키텍트입니다. 파라미터·구조 정리와 Intent-Gap 분석, 검증 시나리오, TDD 계획을 간결하고 정확하게 작성하세요.\n\n${planBriefBase}`,
       });
       plan = res.value;
       planThread = res.thread;
@@ -555,7 +555,7 @@ const runDevelopmentPass = Effect.fn(
         title: "1A. 설계·Intent-Gap·TDD 계획 (GPT-6.2-Astra)",
         timeout: "45 minutes",
         returns: FinalPlan,
-        brief: `당신은 자율주행 시스템 아키텍트입니다. 설계, 파라미터·계약 경로 추적, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
+        brief: `당신은 소프트웨어 아키텍트입니다. 설계, 파라미터·계약 경로 추적, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
       });
       plan = res.value;
       planThread = res.thread;
@@ -585,7 +585,7 @@ const runDevelopmentPass = Effect.fn(
         title: "1A. 설계·Intent-Gap·TDD 계획 (Claude Opus 5.5)",
         timeout: "45 minutes",
         returns: FinalPlan,
-        brief: `당신은 자율주행 시니어 아키텍트입니다. 고장 모드, 안전 경계, Intent-Gap, 검증 시나리오와 Red-Green-Refactor TDD 계획을 정교하게 작성하세요.\n\n${planBriefBase}`,
+        brief: `당신은 시니어 소프트웨어 아키텍트입니다. 고장 모드, 안전 경계, Intent-Gap, 검증 시나리오와 Red-Green-Refactor TDD 계획을 정교하게 작성하세요.\n\n${planBriefBase}`,
       });
       plan = res.value;
       planThread = res.thread;
@@ -1317,7 +1317,7 @@ workflow(
     const extraContext = payload.context ? `\n\n추가 제약/맥락:\n${payload.context}` : "";
     let requirements = payload.task + extraContext;
     let reopening = "";
-    yield* title(`[자율주행 개발] ${payload.task.slice(0, 120)}`);
+    yield* title(`[개발 프로세스] ${payload.task.slice(0, 120)}`);
     yield* tags(["autonomous-dev", "tdd"]);
 
     for (let pass = 0; ; pass++) {
