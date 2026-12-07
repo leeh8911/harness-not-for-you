@@ -51,6 +51,7 @@ const Payload = Schema.Struct({
 });
 
 const TriageResult = Schema.Struct({
+  intentQuestion: Schema.optional(Schema.NullOr(Schema.NonEmptyString)),
   riskLevel: RiskLevel,
   riskReasons: Schema.Array(Schema.String),
   scope: ScopeLevel,
@@ -62,6 +63,11 @@ const TriageResult = Schema.Struct({
   relevantFiles: Schema.Array(Schema.String),
   missingConstraints: Schema.Array(Schema.String),
   summary: Schema.String,
+});
+
+const InterviewTurn = Schema.Struct({
+  kind: Schema.Literals(["question", "statement"]),
+  text: Schema.NonEmptyString,
 });
 
 const DecisionRecord = Schema.Struct({
@@ -89,6 +95,7 @@ const NewlyStoppedCase = Schema.Struct({
 });
 
 const BlockingQuestion = Schema.Struct({
+  revisesIntent: Schema.optional(Schema.Boolean),
   id: Schema.String,
   question: Schema.String,
   affectedPath: Schema.String,
@@ -190,6 +197,7 @@ const WorkflowResult = Schema.Struct({
 });
 
 type BlockingQuestionValue = {
+  revisesIntent?: boolean;
   id: string;
   question: string;
   affectedPath: string;
@@ -325,16 +333,12 @@ function mergeBlockingQuestions(
   primary: ReadonlyArray<BlockingQuestionValue>,
   secondary: ReadonlyArray<BlockingQuestionValue>,
 ): Array<BlockingQuestionValue> {
-  const seen = new Set<string>();
-  const merged: Array<BlockingQuestionValue> = [];
+  const merged = new Map<string, BlockingQuestionValue>();
   for (const q of [...primary, ...secondary]) {
     const key = q.question.trim().toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(q);
-    }
+    if (!merged.has(key) || q.revisesIntent) merged.set(key, q);
   }
-  return merged;
+  return [...merged.values()];
 }
 
 function formatFindings(report: VerificationReportValue): string {
@@ -361,33 +365,18 @@ function hasBlockingIssues(report: VerificationReportValue): boolean {
   return report.findings.some((f) => f.severity === "blocker");
 }
 
-workflow(
-  "autonomous-dev",
-  {
-    version: 1,
-    payload: Payload,
-    returns: WorkflowResult,
-    concurrency: 1,
-    asks: {
-      intent_gap_clarification: "설계 전 미결정·암묵적 의도(Intent Gap) 확인",
-      plan_approval: "설계·TDD 계획 및 검증 시나리오 승인",
-      verification_escalation: "검증 미해결 항목 최종 결정",
-    },
-  },
-  Effect.fn(function* (payload) {
+const runDevelopmentPass = Effect.fn(
+  function* (payload: typeof Payload.Type, requirements: string, reopening: string, pass: number) {
+    const stepKey = (name: string) => pass === 0 ? name : `intent-revision-${pass}-${name}`;
     const maxFixRounds = Math.max(0, Math.min(payload.maxFixRounds ?? 2, 5));
-    const extraContext = payload.context ? `\n\n추가 제약/맥락:\n${payload.context}` : "";
     const testCmdHint = payload.testCommand
       ? `\n지정된 단위 테스트 명령어: \`${payload.testCommand}\``
       : "\n단위 테스트 명령어가 지정되지 않았으므로 저장소의 기존 테스트 프레임워크와 실행 명령어를 파악해 제시하세요.";
 
-    yield* title(`[자율주행 개발] ${payload.task.slice(0, 120)}`);
-    yield* tags(["autonomous-dev", "tdd"]);
-
     // =========================================================================
     // STAGE 0: 트리아지 & 작업 프로파일 분류 (GPT-6.2-Sol, 읽기 전용)
     // =========================================================================
-    const triage = yield* agent("triage-sol", {
+    const classify = (step: string, brief: string) => agent(step, {
       project: payload.project,
       model: MODELS.codexSol,
       workspace: { type: "root" },
@@ -398,7 +387,10 @@ workflow(
       brief:
         `저장소와 아래 요구사항을 빠르게 파악해 작업 프로파일을 분류하세요.\n` +
         `**중요: 읽기 전용입니다. 어떤 파일도 수정하지 마세요.**\n\n` +
-        `요구사항:\n${payload.task}${extraContext}${testCmdHint}\n\n` +
+        `요구사항:\n${brief}${testCmdHint}\n\n` +
+        `interview-me 스킬의 적용 기준을 확인하세요. 사용자가 지정한 의도 문서가 있으면 읽으세요. 자료에서 확인할 수 있는 사실은 직접 조사하세요. ` +
+        `WHY나 관찰 가능한 완료 조건이 빠졌거나, 서로 다른 해석에 따라 첫 설계가 달라지면 intentQuestion에 첫 질문 하나와 근거 있는 추측을 적으세요. ` +
+        `사용자가 인터뷰를 요청했다면 먼저 질문하세요. 명백한 단순 변경이나 이미 충분한 요청이면 null을 반환하세요. 아직 설계하지 말고 직접 사용자에게 묻지도 마세요. 워크플로우가 질문을 전달합니다.\n\n` +
         `분류 기준:\n` +
         `1. riskLevel ("standard" | "high-risk"):\n` +
         `   - 기본값은 "standard"입니다. 인지·판단·제어·측위 모듈이라도 일상 기능 개발·알고리즘 개선·리팩토링·단순 상수/파라미터/threshold 수치 튜닝은 모두 "standard"로 분류하세요.\n` +
@@ -421,6 +413,66 @@ workflow(
         `   - 새로운 제어·상태 머신 로직 없이 파라미터/상수 정리, 단순 수치 튜닝, 단순 코드 정리 수준이면 true.`,
     });
 
+    const triageInput = reopening
+      ? `${requirements}\n\n사용자가 상위 결정을 다시 논의하기로 했습니다. 아래 내용은 아직 합의하지 않은 제안입니다. 첫 질문을 작성하세요.\n${reopening}`
+      : requirements;
+    let triage = yield* classify(stepKey("triage-sol"), triageInput);
+    const firstQuestion = triage.value.intentQuestion ?? (reopening
+      ? `기존 목적과 완료 조건 중 어느 부분을 수정해야 할까요?\n재논의 사유: ${reopening}`
+      : null);
+    if (firstQuestion) {
+      let turn: { kind: "question" | "statement"; text: string } = {
+        kind: "question", text: firstQuestion,
+      };
+      for (let round = 0; ; round++) {
+        const question = turn.kind === "question";
+        const reply = yield* ask(stepKey(`intent-interview-${round}`), {
+          kind: "intent_interview",
+          title: question ? turn.text : "이 의도대로 설계를 시작할까요?",
+          choices: question
+            ? [{ value: "answer", description: "답하거나 추측을 바로잡습니다.", requireReason: true }, "stop"]
+            : [
+                { value: "confirm-and-design", description: "이 내용을 확정하고 새 설계 스레드로 넘깁니다." },
+                { value: "save-and-finish", description: "내용을 확정하고 지정한 프로젝트 상대 경로에 저장한 뒤 마칩니다.", requireReason: true },
+                { value: "revise", description: "고칠 내용이나 아직 논의하지 않은 선택을 적습니다.", requireReason: true },
+                "stop",
+              ],
+          data: question ? {} : { intentMarkdown: turn.text },
+          timeout: "3 days",
+        });
+        if (Option.isNone(reply) || reply.value.choice === "stop") {
+          return yield* stop("사용자 의도를 확정하기 전에 인터뷰가 종료되었습니다.");
+        }
+        if (reply.value.choice === "confirm-and-design") {
+          requirements = turn.text;
+          break;
+        }
+        if (reply.value.choice === "save-and-finish") {
+          const saved = yield* agent(stepKey("save-confirmed-intent"), {
+            project: payload.project, model: MODELS.codexSol, workspace: { type: "root" },
+            title: "확정한 의도 문서 저장", timeout: "15 minutes",
+            returns: Schema.Struct({ path: Schema.NonEmptyString }),
+            brief: `사용자가 지정한 프로젝트 내 경로에 아래 Markdown을 그대로 저장하고 다시 읽어 내용이 같은지 확인하세요. ` +
+              `내용이 같으면 기존 파일을 재사용하세요. 내용이 다르면 원본을 보존하고 같은 폴더에 새 이름을 사용하세요. 실제 저장한 경로를 반환하세요.\n` +
+              `요청 경로: ${reply.value.reason}\n\n${turn.text}`,
+          });
+          return { status: "intent-confirmed" as const, intentPath: saved.value.path, intentMarkdown: turn.text };
+        }
+        const next = yield* agent(stepKey(`interview-turn-${round}`), {
+          thread: triage.thread, timeout: "15 minutes", returns: InterviewTurn,
+          brief: `interview-me 스킬을 읽고 적용하세요. 사용자는 T3 질문 창에서 응답합니다. 파일을 수정하거나 설계하지 마세요.\n` +
+            `직전 ${question ? "질문" : "의도 요약"}:\n${turn.text}\n사용자 답변:\n${reply.value.reason}\n\n` +
+            `의도가 불분명하면 kind=question으로 다음 질문 하나와 추측의 근거를 반환하세요. ` +
+            `설계 선택이 문제라면 현재 동작, 관찰한 사실, 예상한 문제와 대안별 결과를 바탕으로 질문하세요. ` +
+            `의도가 분명하면 kind=statement로 새 설계자가 단독으로 읽을 Markdown을 반환하세요. ` +
+            `WHY, 확인 가능한 GOAL, 명시한 요구·경로·제약, 합의한 제외 범위와 피해야 할 결과를 보존하세요. 미결 사항은 구분하고 철회한 가설은 제외하세요.`,
+        });
+        turn = next.value;
+      }
+      // The interview may change the scope or risk. Reclassify in a clean thread.
+      triage = yield* classify(stepKey("triage-confirmed-intent"), requirements);
+    }
+
     const riskLevel = payload.riskLevel ?? triage.value.riskLevel;
     const scope = payload.scope ?? triage.value.scope;
     const specClarity = payload.specClarity ?? triage.value.specClarity;
@@ -442,6 +494,7 @@ workflow(
     // =========================================================================
     const intentGapInstructions =
       `## Intent-Gap(미인지·암묵적 의도) 추출 필수 규칙\n` +
+      `WHY·GOAL·합의한 제외 범위를 바꿔야 한다면 충돌 지점과 근거를 blockingQuestions에 revisesIntent=true로 기록하세요. 세부 설계로 상위 결정을 바꾸지 마세요.\n` +
       `그럴듯한 해석을 사용자 요구사항처럼 몰래 기정사실화하지 마세요. 다음 3가지를 반드시 수행해 구조화된 필드로 분리하세요:\n` +
       `1. **출처 4분류(decisionRecords)**: 각 핵심 결정을 explicit / evidence-supported / inferred / unknown 으로 구분하고, 같은 요청에서 가능한 경쟁 해석(competingInterpretations)을 함께 기록하세요.\n` +
       `2. **생산자→변환→오버라이드→소비자 경로 추적**: 공유 값·파라미터·기존 로직을 변경/통합할 때 실제 설정 기준으로 변경 전/후 유효값과 외부 동작 변화를 추적하고, 파라미터 역할과 단위(예: padding vs safety_margin, rad vs deg)를 구분하세요.\n` +
@@ -452,7 +505,7 @@ workflow(
       `   - outOfScopeFollowUps: 이번 범위를 넘어서는 인접 모듈 부채/후속 과제`;
 
     const planBriefBase =
-      `요구사항:\n${payload.task}${extraContext}${testCmdHint}\n\n` +
+      `요구사항:\n${requirements}${testCmdHint}\n\n` +
       `${triageSummaryBlock}\n` +
       `**중요: 읽기 전용입니다. 저장소의 어떤 파일도 수정하지 마세요.**\n\n` +
       `${intentGapInstructions}\n\n` +
@@ -478,7 +531,7 @@ workflow(
     if (resolvedPlanner === "codexSol") {
       plannerProvider = "codex";
       designRouteLabel = "설계: GPT-6.2-Sol";
-      const res = yield* agent("plan-sol", {
+      const res = yield* agent(stepKey("plan-sol"), {
         project: payload.project,
         model: MODELS.codexSol,
         workspace: { type: "root" },
@@ -494,7 +547,7 @@ workflow(
       plannerProvider = "codex";
       designRouteLabel =
         scope === "cross-module" ? "설계: GPT-6.2-Astra (다중 모듈)" : "설계: GPT-6.2-Astra";
-      const res = yield* agent("plan-astra", {
+      const res = yield* agent(stepKey("plan-astra"), {
         project: payload.project,
         model: MODELS.codexAstra,
         workspace: { type: "root" },
@@ -509,7 +562,7 @@ workflow(
     } else if (resolvedPlanner === "geminiNeon") {
       plannerProvider = "gemini";
       designRouteLabel = "설계: Gemini 4 Neon";
-      const res = yield* agent("plan-neon", {
+      const res = yield* agent(stepKey("plan-neon"), {
         project: payload.project,
         model: MODELS.geminiNeon,
         workspace: { type: "root" },
@@ -524,7 +577,7 @@ workflow(
     } else {
       plannerProvider = "claude";
       designRouteLabel = "설계: Claude Opus 5.5";
-      const res = yield* agent("plan-opus", {
+      const res = yield* agent(stepKey("plan-opus"), {
         project: payload.project,
         model: MODELS.claudeOpus,
         workspace: { type: "root" },
@@ -580,7 +633,7 @@ workflow(
       const reviewers = selectDesignReviewers();
       return Effect.all(
         reviewers.map((rev) =>
-          agent(`design-review-${rev.key}-${roundIdx}`, {
+          agent(stepKey(`design-review-${rev.key}-${roundIdx}`), {
             project: payload.project,
             model: rev.model,
             workspace: { type: "root" },
@@ -592,7 +645,8 @@ workflow(
               `당신은 설계자와 독립된 블라인드 설계 검수자(${rev.label})입니다.\n` +
               `**읽기 전용입니다. 파일을 수정하지 마세요.**\n` +
               `설계자의 확신이나 결론을 그대로 수용하지 말고, 아래 원본 요청과 제안 설계안을 실제 코드베이스/설정과 대조해 독립적으로 검수하세요.\n\n` +
-              `원본 사용자 요청:\n${payload.task}${extraContext}\n\n` +
+              `설계 기준이 된 사용자 요구사항:\n${requirements}\n\n` +
+              `WHY·GOAL·합의한 제외 범위와 충돌하면 해당 blockingQuestions에 revisesIntent=true를 표시하세요.\n` +
               `${triageSummaryBlock}\n` +
               (priorAnswers ? `이전 사용자 답변:\n${priorAnswers}\n\n` : "") +
               `제안된 설계안 요약 (결론이 아닌 검수 대상):\n` +
@@ -655,7 +709,7 @@ workflow(
     for (let gapRound = 0; gapRound < 2; gapRound++) {
       if (activeQuestions.length === 0) {
         if (activeOmit.length > 0 || activeUnverified.length > 0 || activeStopped.length > plan.newlyStoppedCases.length) {
-          const reconciled = yield* agent(`reconcile-gap-findings-${gapRound}`, {
+          const reconciled = yield* agent(stepKey(`reconcile-gap-findings-${gapRound}`), {
             thread: planThread,
             timeout: "25 minutes",
             returns: FinalPlan,
@@ -672,7 +726,30 @@ workflow(
       }
 
       // Hard Gate: ask user to resolve material blocking gaps (even if autoApprovePlan === true)
-      const clarification = yield* ask(`resolve-gaps-${gapRound}`, {
+      if (activeQuestions.some((q) => q.revisesIntent)) {
+        const conflicts = formatBlockingQuestions(activeQuestions.filter((q) => q.revisesIntent));
+        const review = yield* ask(stepKey(`revisit-intent-${gapRound}`), {
+          kind: "intent_interview",
+          title: "설계안이 합의한 의도와 충돌합니다. 기존 의도를 유지할까요?",
+          choices: ["keep-intent", "reopen-interview", "stop"],
+          data: { requirements, conflicts },
+          timeout: "3 days",
+        });
+        if (Option.isNone(review) || review.value.choice === "stop") return yield* stop("상위 결정 재논의에서 종료되었습니다.");
+        if (review.value.choice === "reopen-interview") {
+          return { status: "reopen-intent" as const, requirements, reopening: conflicts };
+        }
+        const kept = yield* agent(stepKey(`preserve-intent-${gapRound}`), {
+          thread: planThread, timeout: "25 minutes", returns: FinalPlan,
+          brief: `사용자가 기존 의도를 유지하기로 했습니다. 충돌한 제안을 제거하고 검수 의견을 함께 반영해 전체 계획과 질문을 갱신하세요.\n\n${requirements}\n\n${conflicts}\n` +
+            `검수 요약: ${gapAuditSummary}\n불필요한 제약: ${activeOmit.join("; ")}\n미검증 값: ${activeUnverified.join("; ")}\n${formatNewlyStopped(activeStopped)}`,
+        });
+        plan = kept.value;
+        activeQuestions = mergeBlockingQuestions(activeQuestions.filter((q) => !q.revisesIntent), plan.blockingQuestions);
+        if (activeQuestions.some((q) => q.revisesIntent)) return yield* stop("기존 의도에 맞는 설계안을 작성할 수 없어 재논의가 필요합니다.");
+        if (activeQuestions.length === 0) break;
+      }
+      const clarification = yield* ask(stepKey(`resolve-gaps-${gapRound}`), {
         kind: "intent_gap_clarification",
         title: `[설계 검수 · Intent Gap ${activeQuestions.length}건] 구현 전 확인이 필요한 결정사항이 있습니다`,
         choices: ["answer", "proceed-with-defaults", "stop"],
@@ -698,7 +775,7 @@ workflow(
             `[${q.id}] ${q.question} -> 사용자 위임(권장안 적용: ${q.recommended ?? "기본 관례"})`,
           );
         }
-        const deferredPlan = yield* agent(`apply-deferred-gaps-${gapRound}`, {
+        const deferredPlan = yield* agent(stepKey(`apply-deferred-gaps-${gapRound}`), {
           thread: planThread,
           timeout: "25 minutes",
           returns: FinalPlan,
@@ -714,7 +791,7 @@ workflow(
       const userAnswerText = clarification.value.reason ?? "";
       accumulatedAnswers += (accumulatedAnswers ? "\n" : "") + userAnswerText;
 
-      const updated = yield* agent(`incorporate-gap-answers-${gapRound + 1}`, {
+      const updated = yield* agent(stepKey(`incorporate-gap-answers-${gapRound + 1}`), {
         thread: planThread,
         timeout: "30 minutes",
         returns: FinalPlan,
@@ -745,13 +822,18 @@ workflow(
     // Human Plan Approval Gate (skipped only when autoApprovePlan === true)
     if (!payload.autoApprovePlan) {
       for (let rev = 0; rev <= 2; rev++) {
-        const decision = yield* ask(`approve-plan-${rev}`, {
+        const decision = yield* ask(stepKey(`approve-plan-${rev}`), {
           kind: "plan_approval",
           title:
             rev === 0
               ? `[${riskLevel}/${scope}] 설계·TDD 계획 및 검증 시나리오(${plan.verificationScenarios.length}건)를 승인할까요?`
               : `[${riskLevel}/${scope}] 수정된 설계·TDD 계획(수정 ${rev}차)을 승인할까요?`,
-          choices: rev < 2 ? ["approve", "revise", "stop"] : ["approve", "stop"],
+          choices: [
+            "approve",
+            ...(rev < 2 ? ["revise"] : []),
+            { value: "reopen-interview", description: "목적이나 완료 조건을 다시 논의합니다.", requireReason: true },
+            "stop",
+          ],
           data: {
             profile: {
               riskLevel,
@@ -781,8 +863,11 @@ workflow(
           break;
         }
 
+        if (decision.value.choice === "reopen-interview") {
+          return { status: "reopen-intent" as const, requirements, reopening: decision.value.reason! };
+        }
         const feedback = decision.value.reason ?? "설계와 검증 시나리오를 더 구체화해 주세요.";
-        const revised = yield* agent(`revise-plan-${rev + 1}`, {
+        const revised = yield* agent(stepKey(`revise-plan-${rev + 1}`), {
           thread: planThread,
           timeout: "30 minutes",
           returns: FinalPlan,
@@ -794,6 +879,10 @@ workflow(
       }
     }
 
+    const remainingIntentConflicts = plan.blockingQuestions.filter((q) => q.revisesIntent);
+    if (remainingIntentConflicts.length > 0) {
+      return { status: "reopen-intent" as const, requirements, reopening: formatBlockingQuestions(remainingIntentConflicts) };
+    }
     const testCommand = payload.testCommand ?? plan.testCommand;
     const scenarioText = formatScenarios(plan.verificationScenarios);
     const tddUnitsText = formatTddUnits(plan.tddUnits);
@@ -812,7 +901,7 @@ workflow(
 
     const redBrief =
       `지금은 **TDD RED 단계**입니다. 프로덕션 로직을 구현하기 전에 단위 테스트(unittest)를 먼저 작성하고 실패를 확인하세요.\n\n` +
-      `요구사항:\n${payload.task}${extraContext}\n` +
+      `요구사항:\n${requirements}\n` +
       (accumulatedAnswers ? `\n사용자 명확화 답변:\n${accumulatedAnswers}\n` : "") +
       `${assumptionsBlock}\n` +
       `확정 설계 요약:\n${plan.summary}\n${plan.architectureDecisions}\n\n` +
@@ -886,6 +975,7 @@ workflow(
           returns: TddPhaseResult,
           brief:
             `1차 개발 모델(${devName})이 GREEN 단계를 완료하지 못해 폴백으로 인계되었습니다.\n` +
+            `작업 의도와 범위:\n${requirements}\n\n` +
             `실패 사유: ${failDetail}\n\n` +
             `테스트 파일: ${red.value.testFiles.join(", ")}\n` +
             `테스트 실행 명령어: \`${testCommand}\`\n` +
@@ -930,7 +1020,7 @@ workflow(
 
       const greenBrief =
         `지금은 **고위험(high-risk) TDD GREEN 단계**입니다. Claude가 작성한 실패 중인 단위 테스트를 모두 통과시키는 프로덕션 코드를 구현하세요.\n\n` +
-        `요구사항:\n${payload.task}${extraContext}\n` +
+        `요구사항:\n${requirements}\n` +
         (accumulatedAnswers ? `\n사용자 명확화 답변:\n${accumulatedAnswers}\n` : "") +
         `${assumptionsBlock}\n` +
         `확정 설계:\n${plan.summary}\n${plan.architectureDecisions}\n\n` +
@@ -1033,7 +1123,7 @@ workflow(
       roundsUsed = round + 1;
 
       const verifyBriefBase =
-        `요구사항:\n${payload.task}${extraContext}\n` +
+        `요구사항:\n${requirements}\n` +
         (accumulatedAnswers ? `\n사용자 명확화 답변:\n${accumulatedAnswers}\n` : "") +
         `${assumptionsBlock}\n` +
         `작업 프로파일: riskLevel=${riskLevel}, scope=${scope}\n` +
@@ -1136,6 +1226,7 @@ workflow(
         returns: TddPhaseResult,
         brief:
           `독립 검증에서 결함 또는 누락 시나리오가 발견되었습니다. **TDD 방식**으로 먼저 회귀 단위 테스트(RED)를 추가·보강하세요.\n\n` +
+          `작업 의도와 범위:\n${requirements}\n\n` +
           `검증 리포트:\n${combinedFindings}\n\n` +
           `테스트 실행 명령어: \`${testCommand}\`\n\n` +
           `필수 규칙:\n` +
@@ -1154,6 +1245,7 @@ workflow(
         returns: TddPhaseResult,
         brief:
           `검증에서 발견된 결함을 근본적으로 수정하고, 추가된 회귀 테스트를 포함한 **모든 단위 테스트를 통과(GREEN)**시키세요.\n\n` +
+          `작업 의도와 범위:\n${requirements}\n\n` +
           `검증 리포트:\n${combinedFindings}\n\n` +
           `회귀 테스트 결과:\n` +
           `- 테스트 파일: ${fixRed.value.testFiles.join(", ")}\n` +
@@ -1200,5 +1292,39 @@ workflow(
       changedFiles: latestChangedFiles,
       verificationSummaries: latestReports.map((r) => `[${r.reviewer}] ${r.summary}`),
     };
+  },
+);
+
+workflow(
+  "autonomous-dev",
+  {
+    version: 1,
+    payload: Payload,
+    returns: Schema.Union([WorkflowResult, Schema.Struct({
+      status: Schema.Literal("intent-confirmed"),
+      intentPath: Schema.String,
+      intentMarkdown: Schema.String,
+    })]),
+    concurrency: 1,
+    asks: {
+      intent_interview: "설계 전 의도 인터뷰",
+      intent_gap_clarification: "설계 검수에서 발견한 미결 사항 확인",
+      plan_approval: "설계·TDD 계획 및 검증 시나리오 승인",
+      verification_escalation: "검증 미해결 항목 최종 결정",
+    },
+  },
+  Effect.fn(function* (payload) {
+    const extraContext = payload.context ? `\n\n추가 제약/맥락:\n${payload.context}` : "";
+    let requirements = payload.task + extraContext;
+    let reopening = "";
+    yield* title(`[자율주행 개발] ${payload.task.slice(0, 120)}`);
+    yield* tags(["autonomous-dev", "tdd"]);
+
+    for (let pass = 0; ; pass++) {
+      const result = yield* runDevelopmentPass(payload, requirements, reopening, pass);
+      if (result.status !== "reopen-intent") return result;
+      requirements = result.requirements;
+      reopening = result.reopening;
+    }
   }),
 );
