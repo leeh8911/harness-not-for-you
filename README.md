@@ -20,7 +20,8 @@ harness-not-for-you/
 ├── instructions/
 │   ├── base.md                # 3사 공통 전역 지침 (~45줄)
 │   └── overlays/              # 에이전트별 얇은 오버레이 (claude / codex / gemini)
-├── skills/                    # 3사 공통 핵심 스킬 9종 (핵심 7 + 워크플로우 런처 2)
+├── skills/                    # 에이전트 간에 공유하는 스킬과 워크플로우 런처
+│   ├── interview-me/          # Addy Osmani의 설계 전 의도 인터뷰 (MIT)
 │   ├── fluent-korean/         # 의미가 명확한 완결된 한국어 문장 작성 기준 (MIT upstream 포함)
 │   ├── design-gap-check/      # 설계 빈틈 탐색 + 근거 없는 제약 차단
 │   ├── root-cause-debug/      # 가설 → 증거 → 근본 원인 → 실사용 경로 검증
@@ -29,7 +30,7 @@ harness-not-for-you/
 │   ├── gitlab-mr-flow/        # GitLab MR 리뷰 코멘트 선확인 + CI trace 요약
 │   ├── robot-field-ops/       # ROS2 / WSL / SSH / 배포망 / 실동작 검증 규약
 │   ├── cross-review/          # 멀티 모델 블라인드 교차 검토 (Mode A / B)
-│   └── autonomous-dev/        # 자율주행 TDD 멀티 모델 파이프라인 (Mode A / B)
+│   └── autonomous-dev/        # 개발 프로세스 (대화형·T3 워크플로우)
 ├── hooks/
 │   ├── core/                  # 결정론적 가드 3종 (secret / risky-ops / constraint-diff)
 │   ├── manifests/             # 에이전트별 훅 매니페스트 원본
@@ -40,14 +41,16 @@ harness-not-for-you/
 │   └── manifest.json          # 에이전트별 네이티브 플러그인 선언 목록
 ├── workflows/
 │   ├── models.json            # T3 워크플로우 공통 모델 라우팅 정의 (SSOT)
-│   ├── autonomous-dev.ts      # T3 Durable: 설계 → TDD → 독립 검증 → 수정 루프
+│   ├── autonomous-dev.ts      # 개발 프로세스 (트리아지·의도 확인 → 설계 → TDD → 독립 검증 → 수정 루프)
 │   ├── cross-review.ts        # T3 Durable: 멀티 모델 블라인드 교차 검토
 │   └── root-cause-fix.ts      # T3 Durable: 대용량 로그 분석 → 수정 → 독립 검증
 ├── scripts/
 │   ├── sync.py                # Windows / WSL 비파괴 동기화 CLI (--dry-run / --apply / --backup)
 │   └── verify.py              # 스키마 · 시크릿 · 워크플로우 · 동기화 무결성 검증
-└── tests/                     # 훅 및 동기화 스크립트 단위 테스트
+└── tests/                     # 훅, 동기화, 워크플로우 회귀 테스트
 ```
+
+`autonomous-dev`는 목적이나 완료 조건이 불분명하면 설계 전에 한 번에 한 가지를 묻습니다. 의도를 확인한 뒤에는 확정본을 Markdown으로 저장하거나 새 설계 스레드로 전달할 수 있습니다. 인터뷰 분기는 `node --test tests/intent-workflow.test.mjs`로 검증할 수 있습니다. [동봉한 interview-me 원본](https://github.com/addyosmani/agent-skills/blob/57d90c8b288b6d87787e6451f24af6e095ef4488/skills/interview-me/SKILL.md)
 
 ---
 
