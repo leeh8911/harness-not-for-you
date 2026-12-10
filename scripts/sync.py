@@ -194,8 +194,13 @@ def _read_json_safe(path: pathlib.Path) -> dict[str, Any]:
 
 
 def _hook_cmd(python_bin: str, script_path: pathlib.Path, agent: str, event: str) -> str:
+    script = str(script_path)
+    if agent == "claude":
+        # Claude Code runs hooks through Git Bash on Windows, which strips unquoted backslashes.
+        python_bin = python_bin.replace("\\", "/")
+        script = script.replace("\\", "/")
     py = f'"{python_bin}"' if " " in python_bin else python_bin
-    return f'{py} -B "{script_path}" --agent {agent} --event {event}'
+    return f'{py} -B "{script}" --agent {agent} --event {event}'
 
 
 def _is_managed_hook_group(group: Any) -> bool:
