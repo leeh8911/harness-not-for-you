@@ -9,6 +9,8 @@ cd harness-not-for-you
 
 > **설계 철학**: *지침은 극도로 얇게(thin), 반복 절차는 소수 정예 스킬로(on-demand), 절대 어기면 안 되는 경계는 훅으로(deterministic), 멀티 모델 교차 검증과 장기 루프만 T3 워크플로우로(durable).*
 
+설계·복잡한 구현·원인 분석·교차 리뷰에 GPT-6.3 Astra를 우선 사용하고, 작업 분류와 단순 정리에는 GPT-6.2 Sol을 유지합니다. [Astra 운영 및 평가 가이드](docs/astra-6.3.md)에서 작업별 권장 강도, `ultra`와 `persistent`의 선택 기준, T3 입력 예시와 실행 기록 분석 방법을 확인할 수 있습니다.
+
 ---
 
 ## 디렉터리 구조
@@ -46,11 +48,12 @@ harness-not-for-you/
 │   └── root-cause-fix.ts      # T3 Durable: 대용량 로그 분석 → 수정 → 독립 검증
 ├── scripts/
 │   ├── sync.py                # Windows / WSL 비파괴 동기화 CLI (--dry-run / --apply / --backup)
+│   ├── workflow_metrics.py    # T3 실행 기록에서 평가용 수치와 분류만 추출
 │   └── verify.py              # 스키마 · 시크릿 · 워크플로우 · 동기화 무결성 검증
 └── tests/                     # 훅, 동기화, 워크플로우 회귀 테스트
 ```
 
-`autonomous-dev`는 목적이나 완료 조건이 불분명하면 설계 전에 한 번에 한 가지를 묻습니다. 의도를 확인한 뒤에는 확정본을 Markdown으로 저장하거나 새 설계 스레드로 전달할 수 있습니다. 인터뷰 분기는 `node --test tests/intent-workflow.test.mjs`로 검증할 수 있습니다. [동봉한 interview-me 원본](https://github.com/addyosmani/agent-skills/blob/57d90c8b288b6d87787e6451f24af6e095ef4488/skills/interview-me/SKILL.md)
+`autonomous-dev`는 목적이나 완료 조건이 불분명하면 설계 전에 한 번에 한 가지를 묻습니다. 의도를 확인한 뒤에는 확정본을 Markdown으로 저장하거나 새 설계 스레드로 전달할 수 있습니다. 인터뷰와 세 워크플로우의 모델 선택은 `node --test tests/*.test.mjs`로 검증할 수 있습니다. [동봉한 interview-me 원본](https://github.com/addyosmani/agent-skills/blob/57d90c8b288b6d87787e6451f24af6e095ef4488/skills/interview-me/SKILL.md)
 
 ---
 

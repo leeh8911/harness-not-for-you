@@ -9,7 +9,7 @@ const MODELS = {
   },
   codexAstra: {
     instanceId: "codex",
-    model: "gpt-6.2-astra",
+    model: "gpt-6.3-astra",
     options: [{ id: "reasoningEffort", value: "high" }],
   },
   claudeOpus: {
@@ -30,7 +30,30 @@ const MODELS = {
 };
 /* @models-end */
 
+// T3 journals step names, times and structured results, even for interrupted runs.
+function route(stage: string, model: typeof MODELS.codexAstra) {
+  const effort = model.options.find(o => ["reasoningEffort", "effort", "thought_level"].includes(o.id));
+  return `${stage}/${model.model}/${effort?.value ?? "default"}`;
+}
+
+const Difficulty = Schema.Literals(["standard", "complex", "hard", "exceptional", "long-horizon"]);
+const AstraEffort = Schema.Literals(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+
+function selectAstra(difficulty: typeof Difficulty.Type, highRisk: boolean, override?: typeof AstraEffort.Type) {
+  const base = MODELS.codexAstra;
+  const effort = override ?? (difficulty === "long-horizon" ? "persistent"
+    : difficulty === "exceptional" ? "ultra"
+    : highRisk || difficulty === "hard" ? "max"
+    : difficulty === "complex" ? "xhigh"
+    : base.options.find(o => o.id === "reasoningEffort")!.value);
+  const model = { ...base, options: base.options.map(o => o.id === "reasoningEffort" ? { ...o, value: effort } : o) };
+  return { model, effort, label: `GPT-6.3 Astra (${effort})` };
+}
+
 const Payload = Schema.Struct({
+  difficulty: Schema.optional(Difficulty),
+  astraEffort: Schema.optional(AstraEffort),
+  riskLevel: Schema.optional(Schema.Literals(["standard", "high-risk"])),
   project: Schema.String,
   subject: Schema.String,
   context: Schema.optional(Schema.String),
@@ -66,14 +89,17 @@ const CrossReviewResult = Schema.Struct({
 workflow(
   "cross-review",
   {
-    version: 1,
+    version: 2,
     payload: Payload,
     returns: CrossReviewResult,
     concurrency: 2,
   },
   Effect.fn(function* (payload) {
+    const difficulty = payload.difficulty ?? "complex";
+    const risk = payload.riskLevel ?? "standard";
+    const astra = selectAstra(difficulty, risk === "high-risk", payload.astraEffort);
     yield* title(`Cross-Review: ${payload.subject.slice(0, 60)}`);
-    yield* tags(["cross-review", "multi-model", "read-only"]);
+    yield* tags([`difficulty-${difficulty}`, `risk-${risk}`, `astra-${astra.effort}`, "cross-review", "multi-model", "read-only"]);
 
     const focusBlock =
       payload.focusAreas && payload.focusAreas.length > 0
@@ -92,7 +118,7 @@ workflow(
       `3. 확인된 사실과 추론을 구분하고, 참고한 파일/경로를 evidencePaths에 남기세요.\n` +
       `4. 다른 리뷰어의 결론을 추측하지 말고 독립적으로 판단하세요.`;
 
-    const claudeTask = agent("review-claude-opus", {
+    const claudeTask = agent(route("review-claude-opus", MODELS.claudeOpus), {
       project: payload.project,
       model: MODELS.claudeOpus,
       workspace: { type: "root" },
@@ -103,15 +129,15 @@ workflow(
       brief: sharedBrief("Claude Opus 5.5"),
     });
 
-    const codexTask = agent("review-codex-astra", {
+    const codexTask = agent(route("review-codex-astra", astra.model), {
       project: payload.project,
-      model: MODELS.codexAstra,
+      model: astra.model,
       workspace: { type: "root" },
       runtimeMode: "auto",
-      title: "1-B. 독립 리뷰 (GPT-6.2-Astra)",
-      timeout: "25 minutes",
+      title: `1-B. 독립 리뷰 · ${astra.label}`,
+      ...(astra.effort === "persistent" ? {} : { timeout: "25 minutes" }),
       returns: ReviewerOpinion,
-      brief: sharedBrief("GPT-6.2-Astra"),
+      brief: sharedBrief(astra.label),
     });
 
     const runGemini = payload.includeGemini ?? true;
@@ -120,7 +146,7 @@ workflow(
           [
             claudeTask,
             codexTask,
-            agent("review-gemini-neon", {
+            agent(route("review-gemini-neon", MODELS.geminiNeon), {
               project: payload.project,
               model: MODELS.geminiNeon,
               workspace: { type: "root" },
@@ -148,7 +174,7 @@ workflow(
       )
       .join("\n\n");
 
-    const synthesis = yield* agent("synthesize-cross-review", {
+    const synthesis = yield* agent(route("synthesize-cross-review", MODELS.claudeOpus), {
       project: payload.project,
       model: MODELS.claudeOpus,
       workspace: { type: "root" },
