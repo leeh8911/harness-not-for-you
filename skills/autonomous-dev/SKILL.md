@@ -28,12 +28,15 @@ Run a structured, multi-model, TDD-first development pipeline that separates des
 - Mode B의 현재 `.ts` 구현에는 quota 오류를 감지해 모델을 교체하는 자동 복구가 없다. 이 규칙만으로 자동 재실행을 보장하지 않으며, 중단된 실행의 상태를 확인한 후 지원되는 재개 경로에서 이 교체 정책을 적용한다.
 
 ### Stage 0 — Triage (`codexSol`, read-only)
-Classify across 5 axes (honoring any user override):
+Classify across 6 axes (honoring any user override):
 1. `riskLevel`: `standard` (default, including routine refactoring & simple numeric tuning) vs `high-risk` (safety-barrier/E-stop/MRM/watchdog logic, top-level driving mode state machine, fail-safe policy, actuator/CAN sign-unit-coordinate contracts).
 2. `scope`: `local` vs `cross-module` (2+ packages/nodes, shared `.msg`/`.srv`/`.action`/IDL/header contracts, or ~5+ files across modules).
 3. `specClarity`: `clear` vs `ambiguous`.
 4. `introducesNewRestriction`: `true` if adding/tightening any rejection, stop, cancel, or stricter default.
 5. `simpleTuningOrCleanup`: `true` if the task is a straightforward parameter/constant cleanup or routine tuning without new control/state logic.
+6. `difficulty`는 명확한 단일 변경이면 `standard`, 모듈 간 계약 변경이나 여러 가설을 대조해야 하면 `complex`로 분류한다. 하나의 난제를 깊이 검토할 때는 `hard`, 여러 가설이나 계약을 독립적으로 나눠 검증할 수 있는 최고난도 작업은 `exceptional`, 명확한 성공 조건을 두고 장시간 실험과 재검증을 반복해야 하면 `long-horizon`을 선택한다. 단순 대기나 불명확한 목표는 장기 실험에 해당하지 않는다.
+
+Mode A에서는 `target.model`에 `gpt-6.3-astra`, `target.options.reasoningEffort`에 강도를 넣는다. Mode B에서는 `difficulty`, `riskLevel`, `astraEffort`를 입력으로 지정할 수 있다. Astra 강도는 명시한 값, 장기 실험(`persistent`), 최고난도 판단(`ultra`), 단일 난제 또는 고위험(`max`), 복잡한 작업(`xhigh`), 일반 작업(`high`) 순으로 결정한다. 강도 지정은 다른 모델이나 단계의 배정을 바꾸지 않는다.
 
 ### Before design — Establish intent
 
@@ -46,12 +49,8 @@ Show the intent in the user's language, including WHY, observable GOAL, agreed c
 If detailed design conflicts with an agreed goal or exclusion, identify the conflict and bring it back to the user. Change the higher-level intent only after discussing and confirming the revision.
 
 ### Stage 1A — Design & TDD Plan (read-only; Astra / Sol Enabled)
-- **Default Planner Routing** (can be overridden by `planner: "codexSol" | "codexAstra" | "claudeOpus" | "geminiNeon"`):
-  - `standard + clear + simpleTuningOrCleanup` (`local` or simple `cross-module` parameter cleanup) -> **`GPT-6.2-Sol`** (`codexSol`)
-  - `standard + clear` (regular `local` or `cross-module` feature/refactoring) -> **`GPT-6.2-Astra`** (`codexAstra`)
-  - `high-risk` or `ambiguous`:
-    - `local` -> **`GPT-6.2-Astra`** (`codexAstra`)
-    - `cross-module` -> **`GPT-6.2-Astra`** (`codexAstra`, optionally preceded by `Gemini 4 Neon` cross-module context scan if needed)
+- 위험도와 난도가 모두 `standard`이고 요구가 명확하며 새 제약이 없는 단순 정리만 GPT-6.2 Sol(`codexSol`)에 맡긴다. 나머지는 GPT-6.3 Astra(`codexAstra`)가 설계한다. `planner`로 `codexSol`, `codexAstra`, `claudeOpus`, `geminiNeon`을 직접 지정할 수 있다.
+- 난도를 지정하지 않았다면 단순 정리를 제외한 모듈 간 변경, 해석이 갈리는 설계, 새 제약이 있는 작업의 난도를 최소 `complex`로 분류한다.
 - **Follow the `design-gap-check` skill protocol in full** (4-way decision record, `Producer -> Transform -> Override -> Consumer` trace, Newly Stopped Cases, and 3-tier resolution).
 
 ### Stage 1B — Mandatory Independent Design Review & Intent-Gap Gate (read-only; Claude / Gemini)
@@ -68,13 +67,12 @@ If detailed design conflicts with an agreed goal or exclusion, identify the conf
 
 ### Stage 2 — Strict TDD (`Red -> Green -> Refactor`)
 Every phase executes `testCommand` and records real pass/fail counts.
-- `standard`: single-thread continuous TDD (`claudeSonnet` for `local`, `geminiNeon` for `cross-module`, 1 fallback on GREEN failure).
-- `high-risk`: role-split TDD to block confirmation bias — RED (`claudeSonnet`) -> GREEN (`geminiNeon`, fallback `claudeOpus`) -> REFACTOR (`claudeSonnet`).
+- 위험도와 난도가 모두 `standard`이면 단일 스레드에서 진행한다. 단일 모듈은 Sonnet, 여러 모듈은 Neon이 담당하며 GREEN 실패 시 상대 모델이 한 번 인계받는다.
+- 고위험이거나 난도가 `complex` 이상이면 Sonnet이 실패하는 테스트를 작성하고 Astra가 구현한다. GREEN 실패 시 Opus가 인계받는다. Sonnet이 리팩터링하고 테스트를 다시 실행한다.
 
 ### Stage 3 — Independent Cross-Verification (read-only, non-overlapping provider)
 **Hard Rule**: Never let the GREEN implementer verify its own code.
-- `standard`: `codexAstra` verifies all scenarios, units/coordinates/timing, and `testCommand`.
-- `high-risk`: parallel `codexAstra` + non-implementing `claudeOpus`/`geminiNeon`.
+- 매 회차마다 현재 GREEN 담당자의 제공자를 제외하고 과거 GREEN 시도에도 참여하지 않은 계열을 우선한다. 조건이 같으면 Astra, Neon, Opus 순이다. 일반 위험은 한 명, 고위험은 두 명을 새 스레드에 배정한다. 각자 `testCommand`를 실행하고 시나리오와 단위·좌표·시간 기준을 확인한다.
 
-### Stage 4 — TDD Fix Loop (up to 2 rounds)
-On failure or blocker findings: write failing regression test (RED, `claudeSonnet`) -> fix production code without weakening tests (GREEN, escalating to `claudeOpus` on Round 2) -> re-verify (Stage 3). If still unresolved, escalate full findings to the user.
+### Stage 4 — TDD Fix Loop (2 rounds by default)
+검증에서 실패나 차단 결함이 나오면 Sonnet이 회귀 테스트를 먼저 작성한다. 첫 수정은 직전 GREEN 담당자가 수행하며 두 번째 수정부터 Opus가 맡는다. 테스트를 약화하지 말고 매번 검증자를 다시 선정한다. 기본 수정 횟수는 2회다. 미해결 항목은 사용자에게 알리고, 지적을 안고 수락한 결과와 검증 통과를 구분한다. 기존 실행 기록에서 대체 구현과 검증 후 재작업을 구분해 집계한다.

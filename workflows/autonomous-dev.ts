@@ -9,7 +9,7 @@ const MODELS = {
   },
   codexAstra: {
     instanceId: "codex",
-    model: "gpt-6.2-astra",
+    model: "gpt-6.3-astra",
     options: [{ id: "reasoningEffort", value: "high" }],
   },
   claudeOpus: {
@@ -30,6 +30,26 @@ const MODELS = {
 };
 /* @models-end */
 
+// T3 journals step names, times and structured results, even for interrupted runs.
+function route(stage: string, model: typeof MODELS.codexAstra) {
+  const effort = model.options.find(o => ["reasoningEffort", "effort", "thought_level"].includes(o.id));
+  return `${stage}/${model.model}/${effort?.value ?? "default"}`;
+}
+
+const Difficulty = Schema.Literals(["standard", "complex", "hard", "exceptional", "long-horizon"]);
+const AstraEffort = Schema.Literals(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+
+function selectAstra(difficulty: typeof Difficulty.Type, highRisk: boolean, override?: typeof AstraEffort.Type) {
+  const base = MODELS.codexAstra;
+  const effort = override ?? (difficulty === "long-horizon" ? "persistent"
+    : difficulty === "exceptional" ? "ultra"
+    : highRisk || difficulty === "hard" ? "max"
+    : difficulty === "complex" ? "xhigh"
+    : base.options.find(o => o.id === "reasoningEffort")!.value);
+  const model = { ...base, options: base.options.map(o => o.id === "reasoningEffort" ? { ...o, value: effort } : o) };
+  return { model, effort, label: `GPT-6.3 Astra (${effort})` };
+}
+
 const RiskLevel = Schema.Literals(["standard", "high-risk"]);
 const ScopeLevel = Schema.Literals(["local", "cross-module"]);
 const SpecClarity = Schema.Literals(["clear", "ambiguous"]);
@@ -37,6 +57,8 @@ const PlannerChoice = Schema.Literals(["auto", "codexSol", "codexAstra", "claude
 const DesignReviewChoice = Schema.Literals(["auto", "claude", "gemini", "both"]);
 
 const Payload = Schema.Struct({
+  difficulty: Schema.optional(Difficulty),
+  astraEffort: Schema.optional(AstraEffort),
   project: Schema.String,
   task: Schema.String,
   testCommand: Schema.optional(Schema.String),
@@ -51,6 +73,7 @@ const Payload = Schema.Struct({
 });
 
 const TriageResult = Schema.Struct({
+  difficulty: Difficulty,
   intentQuestion: Schema.optional(Schema.NullOr(Schema.NonEmptyString)),
   riskLevel: RiskLevel,
   riskReasons: Schema.Array(Schema.String),
@@ -376,7 +399,7 @@ const runDevelopmentPass = Effect.fn(
     // =========================================================================
     // STAGE 0: 트리아지 & 작업 프로파일 분류 (GPT-6.2-Sol, 읽기 전용)
     // =========================================================================
-    const classify = (step: string, brief: string) => agent(step, {
+    const classify = (step: string, brief: string) => agent(route(step, MODELS.codexSol), {
       project: payload.project,
       model: MODELS.codexSol,
       workspace: { type: "root" },
@@ -410,7 +433,9 @@ const runDevelopmentPass = Effect.fn(
         `4. introducesNewRestriction (boolean):\n` +
         `   - 새로운 거부(rejection), 정지, 취소, 또는 더 엄격한 기본값/제한을 추가·활성화할 가능성이 있으면 true.\n` +
         `5. simpleTuningOrCleanup (boolean):\n` +
-        `   - 새로운 제어·상태 머신 로직 없이 파라미터/상수 정리, 단순 수치 튜닝, 단순 코드 정리 수준이면 true.`,
+        `   - 새로운 제어·상태 머신 로직 없이 파라미터/상수 정리, 단순 수치 튜닝, 단순 코드 정리 수준이면 true.\n` +
+        `6. difficulty: 명확한 단일 변경은 standard, 모듈 간 계약 변경이나 여러 가설을 대조할 때는 complex입니다. ` +
+        `한 문제를 깊이 파고들어야 하면 hard, 여러 독립 가설이나 계약을 병렬로 검증해야 하는 최고난도 작업은 exceptional, 명확한 성공 기준을 두고 장시간 실험과 재검증을 반복해야만 하면 long-horizon을 선택하세요. 단순 대기나 정보 부족은 장기 실험에 해당하지 않습니다.`,
     });
 
     const triageInput = reopening
@@ -448,7 +473,7 @@ const runDevelopmentPass = Effect.fn(
           break;
         }
         if (reply.value.choice === "save-and-finish") {
-          const saved = yield* agent(stepKey("save-confirmed-intent"), {
+          const saved = yield* agent(route(stepKey("save-confirmed-intent"), MODELS.codexSol), {
             project: payload.project, model: MODELS.codexSol, workspace: { type: "root" },
             title: "확정한 의도 문서 저장", timeout: "15 minutes",
             returns: Schema.Struct({ path: Schema.NonEmptyString }),
@@ -458,7 +483,7 @@ const runDevelopmentPass = Effect.fn(
           });
           return { status: "intent-confirmed" as const, intentPath: saved.value.path, intentMarkdown: turn.text };
         }
-        const next = yield* agent(stepKey(`interview-turn-${round}`), {
+        const next = yield* agent(route(stepKey(`interview-turn-${round}`), MODELS.codexSol), {
           thread: triage.thread, timeout: "15 minutes", returns: InterviewTurn,
           brief: `interview-me 스킬을 읽고 적용하세요. 사용자는 T3 질문 창에서 응답합니다. 파일을 수정하거나 설계하지 마세요.\n` +
             `직전 ${question ? "질문" : "의도 요약"}:\n${turn.text}\n사용자 답변:\n${reply.value.reason}\n\n` +
@@ -477,6 +502,13 @@ const runDevelopmentPass = Effect.fn(
     const scope = payload.scope ?? triage.value.scope;
     const specClarity = payload.specClarity ?? triage.value.specClarity;
     const simpleTuningOrCleanup = triage.value.simpleTuningOrCleanup;
+    const simple = riskLevel === "standard" && specClarity === "clear" &&
+      simpleTuningOrCleanup && !triage.value.introducesNewRestriction;
+    const complex = (!simple && scope === "cross-module") ||
+      specClarity === "ambiguous" || triage.value.introducesNewRestriction;
+    const difficulty = payload.difficulty ??
+      (triage.value.difficulty === "standard" && complex ? "complex" : triage.value.difficulty);
+    const astra = selectAstra(difficulty, riskLevel === "high-risk", payload.astraEffort);
     const triageSummaryBlock =
       `트리아지 프로파일: riskLevel=${riskLevel}, scope=${scope}, specClarity=${specClarity}, introducesNewRestriction=${triage.value.introducesNewRestriction}, simpleTuningOrCleanup=${simpleTuningOrCleanup}\n` +
       `- 위험도 근거: ${triage.value.riskReasons.join("; ") || "기본 standard"}\n` +
@@ -487,7 +519,7 @@ const runDevelopmentPass = Effect.fn(
         ? `- 미명시 제약: ${triage.value.missingConstraints.join("; ")}\n`
         : "");
 
-    yield* tags(["autonomous-dev", "tdd", riskLevel, scope]);
+    yield* tags(["autonomous-dev", "tdd", riskLevel, scope, `difficulty-${difficulty}`, specClarity]);
 
     // =========================================================================
     // STAGE 1: 설계 · Intent-Gap 추출 · 검증 시나리오 · TDD 계획 (1:N 라우팅)
@@ -524,14 +556,18 @@ const runDevelopmentPass = Effect.fn(
     const resolvedPlanner: "codexSol" | "codexAstra" | "claudeOpus" | "geminiNeon" =
       requestedPlanner !== "auto"
         ? requestedPlanner
-        : riskLevel === "standard" && specClarity === "clear" && simpleTuningOrCleanup
+        : simple && difficulty === "standard"
           ? "codexSol"
           : "codexAstra";
+
+    const planModel = resolvedPlanner === "codexAstra" ? astra.model : MODELS[resolvedPlanner];
+    const planTimeout = (timeout: string) =>
+      resolvedPlanner === "codexAstra" && astra.effort === "persistent" ? {} : { timeout };
 
     if (resolvedPlanner === "codexSol") {
       plannerProvider = "codex";
       designRouteLabel = "설계: GPT-6.2-Sol";
-      const res = yield* agent(stepKey("plan-sol"), {
+      const res = yield* agent(route(stepKey("plan-sol"), planModel), {
         project: payload.project,
         model: MODELS.codexSol,
         workspace: { type: "root" },
@@ -545,15 +581,14 @@ const runDevelopmentPass = Effect.fn(
       planThread = res.thread;
     } else if (resolvedPlanner === "codexAstra") {
       plannerProvider = "codex";
-      designRouteLabel =
-        scope === "cross-module" ? "설계: GPT-6.2-Astra (다중 모듈)" : "설계: GPT-6.2-Astra";
-      const res = yield* agent(stepKey("plan-astra"), {
+      designRouteLabel = `설계: ${astra.label}`;
+      const res = yield* agent(route(stepKey("plan-astra"), planModel), {
         project: payload.project,
-        model: MODELS.codexAstra,
+        model: astra.model,
         workspace: { type: "root" },
         runtimeMode: "full-access",
-        title: "1A. 설계·Intent-Gap·TDD 계획 (GPT-6.2-Astra)",
-        timeout: "45 minutes",
+        title: `1A. 설계·Intent-Gap·TDD 계획 · ${astra.label}`,
+        ...(astra.effort === "persistent" ? {} : { timeout: "45 minutes" }),
         returns: FinalPlan,
         brief: `당신은 소프트웨어 아키텍트입니다. 설계, 파라미터·계약 경로 추적, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
       });
@@ -562,7 +597,7 @@ const runDevelopmentPass = Effect.fn(
     } else if (resolvedPlanner === "geminiNeon") {
       plannerProvider = "gemini";
       designRouteLabel = "설계: Gemini 4 Neon";
-      const res = yield* agent(stepKey("plan-neon"), {
+      const res = yield* agent(route(stepKey("plan-neon"), planModel), {
         project: payload.project,
         model: MODELS.geminiNeon,
         workspace: { type: "root" },
@@ -577,7 +612,7 @@ const runDevelopmentPass = Effect.fn(
     } else {
       plannerProvider = "claude";
       designRouteLabel = "설계: Claude Opus 5.5";
-      const res = yield* agent(stepKey("plan-opus"), {
+      const res = yield* agent(route(stepKey("plan-opus"), planModel), {
         project: payload.project,
         model: MODELS.claudeOpus,
         workspace: { type: "root" },
@@ -633,7 +668,7 @@ const runDevelopmentPass = Effect.fn(
       const reviewers = selectDesignReviewers();
       return Effect.all(
         reviewers.map((rev) =>
-          agent(stepKey(`design-review-${rev.key}-${roundIdx}`), {
+          agent(route(stepKey(`design-review-${rev.key}-${roundIdx}`), rev.model), {
             project: payload.project,
             model: rev.model,
             workspace: { type: "root" },
@@ -709,9 +744,9 @@ const runDevelopmentPass = Effect.fn(
     for (let gapRound = 0; gapRound < 2; gapRound++) {
       if (activeQuestions.length === 0) {
         if (activeOmit.length > 0 || activeUnverified.length > 0 || activeStopped.length > plan.newlyStoppedCases.length) {
-          const reconciled = yield* agent(stepKey(`reconcile-gap-findings-${gapRound}`), {
+          const reconciled = yield* agent(route(stepKey(`reconcile-gap-findings-${gapRound}`), planModel), {
             thread: planThread,
-            timeout: "25 minutes",
+            ...planTimeout("25 minutes"),
             returns: FinalPlan,
             brief:
               `독립 설계 검수자(${activeReviewerLabel})의 검수 결과를 설계에 반영해 FinalPlan을 정교화하세요 (파일 수정 금지).\n\n` +
@@ -739,8 +774,8 @@ const runDevelopmentPass = Effect.fn(
         if (review.value.choice === "reopen-interview") {
           return { status: "reopen-intent" as const, requirements, reopening: conflicts };
         }
-        const kept = yield* agent(stepKey(`preserve-intent-${gapRound}`), {
-          thread: planThread, timeout: "25 minutes", returns: FinalPlan,
+        const kept = yield* agent(route(stepKey(`preserve-intent-${gapRound}`), planModel), {
+          thread: planThread, ...planTimeout("25 minutes"), returns: FinalPlan,
           brief: `사용자가 기존 의도를 유지하기로 했습니다. 충돌한 제안을 제거하고 검수 의견을 함께 반영해 전체 계획과 질문을 갱신하세요.\n\n${requirements}\n\n${conflicts}\n` +
             `검수 요약: ${gapAuditSummary}\n불필요한 제약: ${activeOmit.join("; ")}\n미검증 값: ${activeUnverified.join("; ")}\n${formatNewlyStopped(activeStopped)}`,
         });
@@ -775,9 +810,9 @@ const runDevelopmentPass = Effect.fn(
             `[${q.id}] ${q.question} -> 사용자 위임(권장안 적용: ${q.recommended ?? "기본 관례"})`,
           );
         }
-        const deferredPlan = yield* agent(stepKey(`apply-deferred-gaps-${gapRound}`), {
+        const deferredPlan = yield* agent(route(stepKey(`apply-deferred-gaps-${gapRound}`), planModel), {
           thread: planThread,
-          timeout: "25 minutes",
+          ...planTimeout("25 minutes"),
           returns: FinalPlan,
           brief:
             `사용자가 미결정 질문에 대해 권장안/합리적 기본값으로 진행하도록 위임했습니다.\n` +
@@ -791,9 +826,9 @@ const runDevelopmentPass = Effect.fn(
       const userAnswerText = clarification.value.reason ?? "";
       accumulatedAnswers += (accumulatedAnswers ? "\n" : "") + userAnswerText;
 
-      const updated = yield* agent(stepKey(`incorporate-gap-answers-${gapRound + 1}`), {
+      const updated = yield* agent(route(stepKey(`incorporate-gap-answers-${gapRound + 1}`), planModel), {
         thread: planThread,
-        timeout: "30 minutes",
+        ...planTimeout("30 minutes"),
         returns: FinalPlan,
         brief:
           `사용자가 아래 설계 검수·Intent-Gap 질문에 답변했습니다. 기존에 명시된 다른 요구사항은 유지하면서 답변만 작업 기록(decisionRecords: "answered")·설계·검증 시나리오·TDD 계획에 정확히 반영하세요 (파일 수정 금지).\n\n` +
@@ -867,9 +902,9 @@ const runDevelopmentPass = Effect.fn(
           return { status: "reopen-intent" as const, requirements, reopening: decision.value.reason! };
         }
         const feedback = decision.value.reason ?? "설계와 검증 시나리오를 더 구체화해 주세요.";
-        const revised = yield* agent(stepKey(`revise-plan-${rev + 1}`), {
+        const revised = yield* agent(route(stepKey(`revise-plan-${rev + 1}`), planModel), {
           thread: planThread,
-          timeout: "30 minutes",
+          ...planTimeout("30 minutes"),
           returns: FinalPlan,
           brief:
             `사용자가 계획 수정을 요청했습니다. 아래 피드백을 반영해 FinalPlan을 업데이트하세요 (파일 수정 금지).\n\n` +
@@ -894,7 +929,8 @@ const runDevelopmentPass = Effect.fn(
     // =========================================================================
     // STAGE 2: TDD 개발 (Red -> Green -> Refactor)
     // =========================================================================
-    let greenProvider: "claude" | "gemini" = "claude";
+    let greenModel: typeof MODELS.claudeSonnet;
+    const greenProviders = new Set<string>();
     let devRouteLabel = "";
     let latestTestFiles: Array<string> = [];
     let latestChangedFiles: Array<string> = [];
@@ -916,16 +952,17 @@ const runDevelopmentPass = Effect.fn(
       `4. \`${testCommand}\`를 실제로 실행해 새 단위 테스트가 **예상된 미구현 이유로 실패(RED)**하는 것을 확인하고 결과를 반환하세요.\n` +
       `5. phase는 반드시 "red"로 반환하세요.`;
 
-    if (riskLevel === "standard") {
+    if (riskLevel === "standard" && difficulty === "standard") {
       const useGeminiForDev = scope === "cross-module";
       const devModel = useGeminiForDev ? MODELS.geminiNeon : MODELS.claudeSonnet;
       const devName = useGeminiForDev ? "Gemini 4 Neon" : "Claude Sonnet 5.5";
       const fallbackModel = useGeminiForDev ? MODELS.claudeSonnet : MODELS.geminiNeon;
       const fallbackName = useGeminiForDev ? "Claude Sonnet 5.5" : "Gemini 4 Neon";
-      greenProvider = useGeminiForDev ? "gemini" : "claude";
+      greenModel = devModel;
+      greenProviders.add(devModel.instanceId);
       devRouteLabel = `TDD 개발: ${devName} (단일 스레드 Red→Green→Refactor)`;
 
-      const red = yield* agent("tdd-red", {
+      const red = yield* agent(route("tdd-red", devModel), {
         project: payload.project,
         model: devModel,
         workspace: { type: "root" },
@@ -936,7 +973,7 @@ const runDevelopmentPass = Effect.fn(
         brief: redBrief,
       });
 
-      const greenTry = yield* agent.try("tdd-green", {
+      const greenTry = yield* agent.try(route("tdd-green", devModel), {
         thread: red.thread,
         timeout: "60 minutes",
         returns: TddPhaseResult,
@@ -965,7 +1002,7 @@ const runDevelopmentPass = Effect.fn(
           greenTry.outcome === "failed"
             ? greenTry.reason
             : `테스트 ${greenTry.value.failedTests}건 실패: ${greenTry.value.testOutputSnippet}`;
-        const fb = yield* agent("tdd-green-fallback", {
+        const fb = yield* agent(route("tdd-green-fallback", fallbackModel), {
           project: payload.project,
           model: fallbackModel,
           workspace: { type: "root" },
@@ -984,11 +1021,11 @@ const runDevelopmentPass = Effect.fn(
         });
         greenResult = fb.value;
         refactorThread = fb.thread;
-        greenProvider = useGeminiForDev ? "claude" : "gemini";
+        greenModel = fallbackModel;
         devRouteLabel += ` → 폴백(${fallbackName})`;
       }
 
-      const refactor = yield* agent("tdd-refactor", {
+      const refactor = yield* agent(route("tdd-refactor", greenModel), {
         thread: refactorThread,
         timeout: "45 minutes",
         returns: TddPhaseResult,
@@ -1004,10 +1041,11 @@ const runDevelopmentPass = Effect.fn(
       latestTestFiles = [...refactor.value.testFiles];
       latestChangedFiles = [...refactor.value.changedFiles];
     } else {
-      greenProvider = "gemini";
-      devRouteLabel = "TDD 개발: Claude Sonnet 5.5(RED) → Gemini 4 Neon(GREEN) → Claude Sonnet 5.5(REFACTOR)";
+      greenModel = astra.model;
+      greenProviders.add(astra.model.instanceId);
+      devRouteLabel = `TDD 개발: Claude Sonnet 5.5(RED) → ${astra.label}(GREEN) → Claude Sonnet 5.5(REFACTOR)`;
 
-      const red = yield* agent("tdd-red-claude", {
+      const red = yield* agent(route("tdd-red-claude", MODELS.claudeSonnet), {
         project: payload.project,
         model: MODELS.claudeSonnet,
         workspace: { type: "root" },
@@ -1019,7 +1057,7 @@ const runDevelopmentPass = Effect.fn(
       });
 
       const greenBrief =
-        `지금은 **고위험(high-risk) TDD GREEN 단계**입니다. Claude가 작성한 실패 중인 단위 테스트를 모두 통과시키는 프로덕션 코드를 구현하세요.\n\n` +
+        `지금은 **TDD GREEN 단계**입니다. 위험도는 ${riskLevel}이고 난도는 ${difficulty}입니다. Claude가 작성한 실패 중인 단위 테스트를 모두 통과시키는 프로덕션 코드를 구현하세요.\n\n` +
         `요구사항:\n${requirements}\n` +
         (accumulatedAnswers ? `\n사용자 명확화 답변:\n${accumulatedAnswers}\n` : "") +
         `${assumptionsBlock}\n` +
@@ -1037,13 +1075,13 @@ const runDevelopmentPass = Effect.fn(
         `3. \`${testCommand}\`를 실행해 **모든 단위 테스트 통과(failedTests === 0)**를 확인하세요.\n` +
         `4. phase는 반드시 "green"으로 반환하세요.`;
 
-      const greenTry = yield* agent.try("tdd-green-gemini", {
+      const greenTry = yield* agent.try(route("tdd-green-astra", astra.model), {
         project: payload.project,
-        model: MODELS.geminiNeon,
+        model: astra.model,
         workspace: { type: "root" },
         runtimeMode: "full-access",
-        title: "2-2. TDD GREEN — 최소 구현 및 통과 (Gemini 4 Neon)",
-        timeout: "60 minutes",
+        title: `2-2. TDD GREEN · 최소 구현 및 통과 · ${astra.label}`,
+        ...(astra.effort === "persistent" ? {} : { timeout: "60 minutes" }),
         returns: TddPhaseResult,
         brief: greenBrief,
       });
@@ -1063,7 +1101,7 @@ const runDevelopmentPass = Effect.fn(
           greenTry.outcome === "failed"
             ? greenTry.reason
             : `테스트 ${greenTry.value.failedTests}건 실패: ${greenTry.value.testOutputSnippet}`;
-        const fb = yield* agent("tdd-green-fallback-opus", {
+        const fb = yield* agent(route("tdd-green-fallback-opus", MODELS.claudeOpus), {
           project: payload.project,
           model: MODELS.claudeOpus,
           workspace: { type: "root" },
@@ -1072,15 +1110,15 @@ const runDevelopmentPass = Effect.fn(
           timeout: "60 minutes",
           returns: TddPhaseResult,
           brief:
-            `Gemini 4 Neon이 GREEN 단계를 완료하지 못해 폴백으로 인계되었습니다.\n` +
+            `${astra.label}이 GREEN 단계를 완료하지 못해 폴백으로 인계되었습니다.\n` +
             `실패 사유: ${failDetail}\n\n${greenBrief}`,
         });
         greenResult = fb.value;
-        greenProvider = "claude";
+        greenModel = MODELS.claudeOpus;
         devRouteLabel += " → GREEN 폴백(Claude Opus 5.5)";
       }
 
-      const refactor = yield* agent("tdd-refactor-claude", {
+      const refactor = yield* agent(route("tdd-refactor-claude", MODELS.claudeSonnet), {
         thread: red.thread,
         timeout: "60 minutes",
         returns: TddPhaseResult,
@@ -1104,18 +1142,12 @@ const runDevelopmentPass = Effect.fn(
     // =========================================================================
     // STAGE 3: 독립 교차 검증 (구현자 ≠ 검증자, 읽기 전용) + STAGE 4 TDD 수정 루프
     // =========================================================================
-    const secondVerifier =
-      riskLevel === "high-risk"
-        ? greenProvider === "gemini"
-          ? { key: "opus", label: "Claude Opus 5.5", model: MODELS.claudeOpus }
-          : { key: "neon", label: "Gemini 4 Neon", model: MODELS.geminiNeon }
-        : null;
-
-    const verifyRouteLabel = secondVerifier
-      ? `검증: GPT-6.2-Astra ∥ ${secondVerifier.label} (비겹침 2중 교차검증)`
-      : "검증: GPT-6.2-Astra (독립 단독 검증)";
-    const routingSummary = `${designRouteLabel} | ${devRouteLabel} | ${verifyRouteLabel}`;
-
+    const verifiers = [
+      { key: "astra", label: astra.label, model: astra.model },
+      { key: "neon", label: "Gemini 4 Neon", model: MODELS.geminiNeon },
+      { key: "opus", label: "Claude Opus 5.5", model: MODELS.claudeOpus },
+    ];
+    let routingSummary = `${designRouteLabel} | ${devRouteLabel}`;
     let latestReports: Array<VerificationReportValue> = [];
     let roundsUsed = 0;
 
@@ -1135,49 +1167,34 @@ const runDevelopmentPass = Effect.fn(
         `관련 변경 파일: ${latestChangedFiles.join(", ")}\n\n` +
         `**중요: 읽기 전용 검증입니다. 저장소의 어떤 파일도 수정하지 마세요.**`;
 
-      const astraVerify = agent(`verify-astra-${round}`, {
-        project: payload.project,
-        model: MODELS.codexAstra,
-        workspace: { type: "root" },
-        runtimeMode: "full-access",
-        title: `3-1. 독립 검증 #${round + 1} (GPT-6.2-Astra)`,
-        timeout: "45 minutes",
-        returns: VerificationReport,
-        brief:
-          `당신은 독립 검증자(GPT-6.2-Astra)입니다. 구현과 단위 테스트가 설계·정확성·안전 경계 기준을 충족하는지 엄격히 검증하세요.\n\n` +
-          `${verifyBriefBase}\n\n` +
-          `검증 체크리스트:\n` +
-          `1. \`${testCommand}\`를 직접 실행해 전체 단위 테스트 통과 여부를 확인하세요.\n` +
-          `2. 모든 검증 시나리오가 실제 코드와 테스트 단언문에 의해 검증되는지, 추론 가정이 요구사항으로 승격되지 않았는지 대조하세요.\n` +
-          `3. 좌표계/단위 불일치, 타임스탬프 지연/역전, 경계조건, 예외 처리, 기존 지원 동작의 의도치 않은 회귀를 집중 감사하세요.\n` +
-          `4. reviewer는 "GPT-6.2-Astra"로 반환하세요.`,
-      });
-
-      if (secondVerifier) {
-        const secondVerify = agent(`verify-${secondVerifier.key}-${round}`, {
+      // Exclude the current implementer. Prefer providers that never attempted
+      // GREEN, since a failed or superseded attempt may have left edits behind.
+      greenProviders.add(greenModel.instanceId);
+      const reviewers = verifiers.filter(v => v.model.instanceId !== greenModel.instanceId)
+        .sort((a, b) => Number(greenProviders.has(a.model.instanceId)) - Number(greenProviders.has(b.model.instanceId)))
+        .slice(0, riskLevel === "high-risk" ? 2 : 1);
+      routingSummary += ` | 검증 ${round + 1}회차: ${reviewers.map(v => v.label).join(" ∥ ")}`;
+      const reports = yield* Effect.all(reviewers.map((rev, index) =>
+        agent(route(`verify-${rev.key}-${round}`, rev.model), {
           project: payload.project,
-          model: secondVerifier.model,
+          model: rev.model,
           workspace: { type: "root" },
           runtimeMode: "full-access",
-          title: `3-2. 교차 검증 #${round + 1} (${secondVerifier.label})`,
-          timeout: "45 minutes",
+          title: `3-${index + 1}. 독립 검증 #${round + 1} · ${rev.label}`,
+          ...(rev.key === "astra" && astra.effort === "persistent" ? {} : { timeout: "45 minutes" }),
           returns: VerificationReport,
           brief:
-            `당신은 독립 교차 검증자(${secondVerifier.label})입니다. 구현에 참여하지 않은 제3자 관점에서 테스트 품질과 설계·안전 정합성을 감사하세요.\n\n` +
+            `당신은 독립 검증자(${rev.label})입니다. 구현과 테스트를 설계·정확성·안전 경계 기준으로 검증하세요.\n\n` +
             `${verifyBriefBase}\n\n` +
-            `검증 체크리스트:\n` +
-            `1. \`${testCommand}\`를 직접 실행해 단위 테스트 통과 여부를 확인하세요.\n` +
-            `2. 허수 테스트(tautological test), 과도한 모킹, 느슨한 assertion 없이 실패/고장/안전 시나리오를 실질적으로 검출하는지 감사하세요.\n` +
-            `3. 다중 파일 정합성, 설계 대비 누락 요구사항, 숨은 부작용을 찾아 보고하세요.\n` +
-            `4. reviewer는 "${secondVerifier.label}"로 반환하세요.`,
-        });
-
-        const [r1, r2] = yield* Effect.all([astraVerify, secondVerify], { concurrency: 2 });
-        latestReports = [r1.value, r2.value];
-      } else {
-        const r1 = yield* astraVerify;
-        latestReports = [r1.value];
-      }
+            `1. \`${testCommand}\`를 직접 실행해 전체 단위 테스트 통과 여부를 확인하세요.\n` +
+            `2. 모든 시나리오가 실제 코드와 테스트 단언문에 반영되었는지, 추론한 가정이 요구사항에 섞였는지 대조하세요.\n` +
+            (index === 0
+              ? `3. 좌표계와 단위, 타임스탬프 지연·역전, 경계조건, 예외 처리, 기존 동작의 회귀를 집중 점검하세요.\n`
+              : `3. 무의미한 단언문, 과도한 모킹, 검출하지 못하는 고장, 다중 파일 정합성, 숨은 부작용을 집중 점검하세요.\n`) +
+            `4. reviewer는 "${rev.label}"로 반환하세요.`,
+        })
+      ), { concurrency: 2 });
+      latestReports = reports.map(r => r.value);
 
       const anyBlocked = latestReports.some((r) => hasBlockingIssues(r));
       if (!anyBlocked) {
@@ -1204,19 +1221,10 @@ const runDevelopmentPass = Effect.fn(
       }
 
       const combinedFindings = latestReports.map((r) => formatFindings(r)).join("\n\n");
-      const escalateToOpus = round >= 1;
-      const fixGreenModel = escalateToOpus
-        ? MODELS.claudeOpus
-        : greenProvider === "gemini"
-          ? MODELS.geminiNeon
-          : MODELS.claudeSonnet;
-      const fixGreenLabel = escalateToOpus
-        ? "Claude Opus 5.5 (에스컬레이션)"
-        : greenProvider === "gemini"
-          ? "Gemini 4 Neon"
-          : "Claude Sonnet 5.5";
+      const fixGreenModel = round >= 1 ? MODELS.claudeOpus : greenModel;
+      const fixGreenLabel = fixGreenModel === astra.model ? astra.label : fixGreenModel.model;
 
-      const fixRed = yield* agent(`fix-red-sonnet-${round + 1}`, {
+      const fixRed = yield* agent(route(`fix-red-sonnet-${round + 1}`, MODELS.claudeSonnet), {
         project: payload.project,
         model: MODELS.claudeSonnet,
         workspace: { type: "root" },
@@ -1235,13 +1243,13 @@ const runDevelopmentPass = Effect.fn(
           `3. phase는 "red"로 반환하세요.`,
       });
 
-      const fixGreen = yield* agent(`fix-green-${round + 1}`, {
+      const fixGreen = yield* agent(route(`fix-green-${round + 1}`, fixGreenModel), {
         project: payload.project,
         model: fixGreenModel,
         workspace: { type: "root" },
         runtimeMode: "full-access",
         title: `4-2. 결함 수정 및 테스트 통과 #${round + 1} (${fixGreenLabel} GREEN)`,
-        timeout: "60 minutes",
+        ...(fixGreenModel === astra.model && astra.effort === "persistent" ? {} : { timeout: "60 minutes" }),
         returns: TddPhaseResult,
         brief:
           `검증에서 발견된 결함을 근본적으로 수정하고, 추가된 회귀 테스트를 포함한 **모든 단위 테스트를 통과(GREEN)**시키세요.\n\n` +
@@ -1257,6 +1265,8 @@ const runDevelopmentPass = Effect.fn(
           `3. phase는 "green"으로 반환하세요.`,
       });
 
+      greenModel = fixGreenModel;
+      routingSummary += ` | 수정 ${round + 1}회차: ${fixGreenLabel}`;
       latestTestFiles = [...fixGreen.value.testFiles];
       latestChangedFiles = [...fixGreen.value.changedFiles];
     }
@@ -1298,7 +1308,7 @@ const runDevelopmentPass = Effect.fn(
 workflow(
   "autonomous-dev",
   {
-    version: 1,
+    version: 2,
     payload: Payload,
     returns: Schema.Union([WorkflowResult, Schema.Struct({
       status: Schema.Literal("intent-confirmed"),

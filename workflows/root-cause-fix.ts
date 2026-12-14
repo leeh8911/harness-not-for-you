@@ -9,7 +9,7 @@ const MODELS = {
   },
   codexAstra: {
     instanceId: "codex",
-    model: "gpt-6.2-astra",
+    model: "gpt-6.3-astra",
     options: [{ id: "reasoningEffort", value: "high" }],
   },
   claudeOpus: {
@@ -30,7 +30,30 @@ const MODELS = {
 };
 /* @models-end */
 
+// T3 journals step names, times and structured results, even for interrupted runs.
+function route(stage: string, model: typeof MODELS.codexAstra) {
+  const effort = model.options.find(o => ["reasoningEffort", "effort", "thought_level"].includes(o.id));
+  return `${stage}/${model.model}/${effort?.value ?? "default"}`;
+}
+
+const Difficulty = Schema.Literals(["standard", "complex", "hard", "exceptional", "long-horizon"]);
+const AstraEffort = Schema.Literals(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+
+function selectAstra(difficulty: typeof Difficulty.Type, highRisk: boolean, override?: typeof AstraEffort.Type) {
+  const base = MODELS.codexAstra;
+  const effort = override ?? (difficulty === "long-horizon" ? "persistent"
+    : difficulty === "exceptional" ? "ultra"
+    : highRisk || difficulty === "hard" ? "max"
+    : difficulty === "complex" ? "xhigh"
+    : base.options.find(o => o.id === "reasoningEffort")!.value);
+  const model = { ...base, options: base.options.map(o => o.id === "reasoningEffort" ? { ...o, value: effort } : o) };
+  return { model, effort, label: `GPT-6.3 Astra (${effort})` };
+}
+
 const Payload = Schema.Struct({
+  difficulty: Schema.optional(Difficulty),
+  astraEffort: Schema.optional(AstraEffort),
+  riskLevel: Schema.optional(Schema.Literals(["standard", "high-risk"])),
   project: Schema.String,
   symptom: Schema.String,
   logPaths: Schema.optional(Schema.Array(Schema.String)),
@@ -76,7 +99,7 @@ const RootCauseResult = Schema.Struct({
 workflow(
   "root-cause-fix",
   {
-    version: 1,
+    version: 2,
     payload: Payload,
     returns: RootCauseResult,
     concurrency: 1,
@@ -85,22 +108,27 @@ workflow(
     },
   },
   Effect.fn(function* (payload) {
+    const difficulty = payload.difficulty ?? "complex";
+    const risk = payload.riskLevel ?? "standard";
+    const astra = selectAstra(difficulty, risk === "high-risk", payload.astraEffort);
     yield* title(`Root-Cause Fix: ${payload.symptom.slice(0, 55)}`);
-    yield* tags(["root-cause-debug", "multi-model"]);
+    yield* tags([`difficulty-${difficulty}`, `risk-${risk}`, `astra-${astra.effort}`, "root-cause-debug", "multi-model"]);
 
     const logBlock =
       payload.logPaths && payload.logPaths.length > 0
         ? `\n참고 로그/파일 경로:\n${payload.logPaths.map((p) => `- ${p}`).join("\n")}\n`
         : "";
 
-    // Stage 1: Gemini 4 Neon reads large logs & codebase (read-only) to pinpoint root cause
-    const diagnosis = yield* agent("diagnose-gemini-neon", {
+    // Stage 1: Diagnose in a fresh, read-only thread.
+    const complex = difficulty !== "standard" || risk === "high-risk";
+    const diagnostician = complex ? astra.model : MODELS.geminiNeon;
+    const diagnosis = yield* agent(route("diagnose", diagnostician), {
       project: payload.project,
-      model: MODELS.geminiNeon,
+      model: diagnostician,
       workspace: { type: "root" },
       runtimeMode: "auto",
-      title: "1. 대용량 로그·코드 근본 원인 규명 (Gemini 4 Neon)",
-      timeout: "30 minutes",
+      title: `1. 로그와 코드에서 원인 규명 · ${complex ? astra.label : "Gemini 4 Neon"}`,
+      ...(complex && astra.effort === "persistent" ? {} : { timeout: "30 minutes" }),
       returns: DiagnosisReport,
       brief:
         `root-cause-debug 스킬 절차에 따라 아래 장애의 근본 원인을 규명하세요. **read-only이며 파일을 수정하지 마세요.**\n\n` +
@@ -132,14 +160,16 @@ workflow(
       }
     }
 
-    // Stage 2: Claude Sonnet 5.5 applies the minimal fix and verifies the live path
-    const fix = yield* agent("apply-fix-claude-sonnet", {
+    // Stage 2: Preserve a non-Codex path for straightforward fixes.
+    const implementer = complex ? astra.model : MODELS.claudeSonnet;
+    const verifier = complex ? MODELS.claudeOpus : astra.model;
+    const fix = yield* agent(route("apply-fix", implementer), {
       project: payload.project,
-      model: MODELS.claudeSonnet,
+      model: implementer,
       workspace: { type: "root" },
       runtimeMode: "full-access",
-      title: "2. 최소 원인 수정 및 실경로 검증 (Claude Sonnet 5.5)",
-      timeout: "45 minutes",
+      title: `2. 최소 수정 및 실경로 검증 · ${complex ? astra.label : "Claude Sonnet 5.5"}`,
+      ...(complex && astra.effort === "persistent" ? {} : { timeout: "45 minutes" }),
       returns: FixExecution,
       brief:
         `확정된 근본 원인을 최소 범위로 수정하고 실사용 경로를 검증하세요.\n\n` +
@@ -153,14 +183,14 @@ workflow(
         `2. 수정 후 실제 검증 명령을 실행하고 결과를 기록하세요.`,
     });
 
-    // Stage 3: GPT-6.2-Astra independently verifies (non-overlapping provider, read-only)
-    const check = yield* agent("verify-fix-codex-astra", {
+    // Stage 3: Always verify with a different provider.
+    const check = yield* agent(route("verify-fix", verifier), {
       project: payload.project,
-      model: MODELS.codexAstra,
+      model: verifier,
       workspace: { type: "root" },
       runtimeMode: "auto",
-      title: "3. 독립 교차 검증 (GPT-6.2-Astra)",
-      timeout: "25 minutes",
+      title: `3. 독립 교차 검증 · ${complex ? "Claude Opus 5.5" : astra.label}`,
+      ...(!complex && astra.effort === "persistent" ? {} : { timeout: "25 minutes" }),
       returns: IndependentCheck,
       brief:
         `독립 검증자로서 수정 사항을 검토하세요. **read-only이며 파일을 수정하지 마세요.**\n\n` +
