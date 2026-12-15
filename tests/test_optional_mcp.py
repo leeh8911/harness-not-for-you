@@ -13,7 +13,10 @@ from unittest import mock
 try:
     import tomllib
 except ImportError:
-    tomllib = None
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -219,7 +222,6 @@ class TestOwnership(unittest.TestCase):
                 with mock.patch.object(sync, "REPO_ROOT", fake):
                     planner = sync.SyncPlanner(home=home, apply=True, backup=False, show_diff=False, python_bin=sys.executable)
                     sync.sync_mcp(planner, {"claude", "codex", "gemini"})
-                    sync.commit_opt_in_state(planner)
                 self.assertEqual(sync.REPO_ROOT, real)
             self.assertIn("context-mode@9.9.9", " ".join(claude_entry(home)["args"]))
             self.assertIn("context-mode@9.9.9", codex_text(home))
@@ -263,57 +265,161 @@ class TestPerAgentState(unittest.TestCase):
             self.assertIn("설정 파일을 읽을 수 없음", proc.stdout)
 
 
-CODEX_SPELLINGS = {
-    "quoted table": '[mcp_servers."context-mode"]\ncommand = "node"\n',
-    "dotted key": '[mcp_servers]\ncontext-mode = { command = "node" }\n',
-    "dotted path": 'mcp_servers.context-mode.command = "node"\n',
-    "inline root": 'mcp_servers = { "context-mode" = { command = "node" } }\n',
-}
+needs_parser = unittest.skipIf(tomllib is None, "TOML parser (tomllib or tomli) unavailable")
 
 
-class TestCodexToml(unittest.TestCase):
-    def test_every_toml_spelling_of_a_user_server_is_protected(self):
-        root_level = {"dotted path", "inline root"}  # root-level keys must precede the first table header
-        for label, snippet in CODEX_SPELLINGS.items():
-            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+def parsed(home):
+    return tomllib.loads(codex_text(home))
+
+
+def tree_bytes(home):
+    return {p: p.read_bytes() for p in home.rglob("*") if p.is_file() and ".agent-harness-backups" not in p.parts}
+
+
+def appended(home, text):
+    path = home / ".codex" / "config.toml"
+    path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+    return path
+
+
+@needs_parser
+class TestReportedLosses(unittest.TestCase):
+    def codex_enabled_home(self, td):
+        home = seeded_home(td)
+        self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+        return home
+
+    def assert_untouched_by_sync_and_disable(self, home, td):
+        before = tree_bytes(home)
+        self.assertEqual(run(SYNC, "--apply", "--local-only", "--home", td).returncode, 0)
+        run(OPT, "disable", NAME, "--agents", "codex", "--home", td, "--apply")
+        after = tree_bytes(home)
+        for path in (home / ".codex" / "config.toml",):
+            self.assertEqual(before[path], after[path])
+
+    def test_env_table_outside_block_is_not_ours_and_keeps_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = self.codex_enabled_home(td)
+            appended(home, '\n[mcp_servers.context-mode.env]\nK = "v"\n')
+            verify = run(OPT, "verify", NAME, "--agents", "codex", "--home", td, "--no-handshake")
+            self.assertNotEqual(verify.returncode, 0)
+            self.assert_untouched_by_sync_and_disable(home, td)
+            table = parsed(home)["mcp_servers"][NAME]
+            self.assertEqual((table["env"], "command" in table, "args" in table), ({"K": "v"}, True, True))
+
+    def test_table_rewritten_inside_block_with_other_version_and_env_is_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = self.codex_enabled_home(td)
+            path = home / ".codex" / "config.toml"
+            edited = (codex_text(home).replace("[mcp_servers.context-mode]", "[mcp_servers.'context-mode']")
+                      .replace("context-mode@2.2.20", "context-mode@2.2.19")
+                      .replace("startup_timeout_sec = 60", 'startup_timeout_sec = 60\nenv = { A = "1" }'))
+            path.write_text(edited, encoding="utf-8")
+            self.assert_untouched_by_sync_and_disable(home, td)
+            table = parsed(home)["mcp_servers"][NAME]
+            self.assertEqual(table["env"], {"A": "1"})
+            self.assertIn("context-mode@2.2.19", table["args"])
+
+    def test_root_inline_table_aborts_everything_before_any_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            (home / ".codex" / "config.toml").write_text('mcp_servers = { other = { command = "x" } }\n', encoding="utf-8")
+            before = tree_bytes(home)
+            proc = run(OPT, "enable", NAME, "--home", td, "--apply")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(before, tree_bytes(home))
+            self.assertIsNone(claude_entry(home))
+            self.assertEqual(opt_state(home), {})
+
+    def test_text_after_end_marker_or_duplicate_table_is_detected(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = self.codex_enabled_home(td)
+            appended(home, "\nenabled = false\n")
+            self.assertNotEqual(run(OPT, "verify", NAME, "--agents", "codex", "--home", td, "--no-handshake").returncode, 0)
+            self.assert_untouched_by_sync_and_disable(home, td)
+            tables = parsed(home)["mcp_servers"]
+            self.assertEqual(tables[NAME]["enabled"], False)
+            self.assertNotIn("enabled", tables["context7"])
+        with tempfile.TemporaryDirectory() as td:
+            home = self.codex_enabled_home(td)
+            appended(home, '\n[mcp_servers.context-mode]\ncommand = "x"\n')
+            before = tree_bytes(home)
+            verify = run(OPT, "verify", NAME, "--agents", "codex", "--home", td, "--no-handshake")
+            self.assertNotEqual(verify.returncode, 0)
+            self.assertIn("읽을 수 없음", verify.stdout)
+            self.assertNotEqual(run(SYNC, "--apply", "--local-only", "--home", td).returncode, 0)
+            self.assertNotEqual(run(OPT, "disable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            self.assertEqual(before, tree_bytes(home))
+
+    def test_escaped_and_quoted_user_spellings_are_recognised_by_the_parser(self):
+        spellings = ['[mcp_servers."context\\u002dmode"]\ncommand = "node"\n', "[mcp_servers.'context-mode']\ncommand = \"node\"\n",
+                     "[mcp_servers]\ncontext-mode = { command = \"node\" }\n"]
+        for snippet in spellings:
+            with self.subTest(snippet), tempfile.TemporaryDirectory() as td:
                 home = seeded_home(td)
-                path = home / ".codex" / "config.toml"
-                body = path.read_text(encoding="utf-8")
-                path.write_text(snippet + "\n" + body if label in root_level else body + "\n" + snippet, encoding="utf-8")
-                before = path.read_bytes()
-                self.assertIn(NAME, sync._scan_toml_servers(path.read_text(encoding="utf-8"))[0])
+                appended(home, "\n" + snippet)
+                before = tree_bytes(home)
                 proc = run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply")
-                if label == "inline root":
-                    # A root inline table cannot coexist with the harness's [mcp_servers.*] tables; nothing is written.
-                    self.assertNotEqual(proc.returncode, 0)
-                    self.assertEqual(before, path.read_bytes())
-                    continue
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                after = codex_text(home)
-                self.assertNotIn("context-mode@", after)
                 self.assertIn("[skip]", proc.stdout)
-                if tomllib:
-                    self.assertEqual(list(tomllib.loads(after)["mcp_servers"]).count(NAME), 1)
+                self.assertEqual(parsed(home)["mcp_servers"][NAME], {"command": "node"})
+                self.assertEqual(before[home / ".codex" / "config.toml"], (home / ".codex" / "config.toml").read_bytes())
 
-    def test_unparsable_toml_is_not_written(self):
-        if tomllib is None:
-            self.skipTest("tomllib unavailable")
+    def test_non_object_mcp_servers_is_never_replaced(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            (home / ".claude.json").write_text(json.dumps({"mcpServers": ["keep", "me"]}))
+            before = tree_bytes(home)
+            self.assertNotEqual(run(OPT, "enable", NAME, "--home", td, "--apply").returncode, 0)
+            self.assertEqual(before, tree_bytes(home))
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            run(OPT, "enable", NAME, "--agents", "claude,codex", "--home", td, "--apply")
+            (home / ".claude.json").write_text(json.dumps({"mcpServers": "oops"}))
+            before = tree_bytes(home)
+            self.assertNotEqual(run(SYNC, "--apply", "--local-only", "--home", td).returncode, 0)
+            self.assertEqual(before, tree_bytes(home))
+
+    def test_user_table_inside_the_shared_block_blocks_the_update(self):
         with tempfile.TemporaryDirectory() as td:
             home = seeded_home(td)
             path = home / ".codex" / "config.toml"
-            path.write_text(path.read_text(encoding="utf-8") + "\n[broken\nkey = \n", encoding="utf-8")
-            before = path.read_bytes()
+            path.write_text(path.read_text(encoding="utf-8").replace("# END AGENT-HARNESS MANAGED MCP", '[mcp_servers.mine]\ncommand = "keep"\n# END AGENT-HARNESS MANAGED MCP'), encoding="utf-8")
+            before = tree_bytes(home)
             proc = run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply")
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("Invalid TOML", proc.stderr)
-            self.assertEqual(before, path.read_bytes())
-            self.assertNotIn("optional_mcp", json.loads((home / ".agent-harness" / "state.json").read_text()))
+            self.assertIn("alter other settings", proc.stderr)
+            self.assertEqual(before, tree_bytes(home))
 
-    def test_scanner_matches_parser_on_servers(self):
-        text = '[tui]\ntheme = "x"\n[mcp_servers.a]\nurl = "u"\n[mcp_servers."b c".env]\nK = "v"\n'
-        self.assertEqual(sync._scan_toml_servers(text), ({"a", "b c"}, False))
-        if tomllib:
-            self.assertEqual(set(tomllib.loads(text)["mcp_servers"]), {"a", "b c"})
+    def test_enable_then_disable_restores_the_original_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            original = (home / ".codex" / "config.toml").read_bytes()
+            run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply")
+            self.assertNotEqual(original, (home / ".codex" / "config.toml").read_bytes())
+            run(OPT, "disable", NAME, "--agents", "codex", "--home", td, "--apply")
+            self.assertEqual(original, (home / ".codex" / "config.toml").read_bytes())
+
+
+class TestWithoutTomlParser(unittest.TestCase):
+    def test_codex_opt_in_stops_but_default_sync_and_json_agents_still_work(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            run(OPT, "enable", NAME, "--agents", "claude", "--home", td, "--apply")
+            before = tree_bytes(home)
+            with mock.patch.object(sync, "tomllib", None):
+                planner = sync.SyncPlanner(home=home, apply=True, backup=False, show_diff=False, python_bin=sys.executable)
+                sync.sync_mcp(planner, {"claude", "codex", "gemini"})  # nothing opted in for Codex: legacy path, no parser needed
+                planner = sync.SyncPlanner(home=home, apply=True, backup=False, show_diff=False, python_bin=sys.executable)
+                sync.opt_in_entry(planner, NAME)["agents"].append("codex")
+                with self.assertRaisesRegex(ValueError, "TOML parser"):
+                    sync.sync_mcp(planner, {"claude", "codex", "gemini"})
+                self.assertEqual(sync.mcp_install_state(home, NAME, load_spec(), "codex"), "unsupported")
+            self.assertEqual(before, tree_bytes(home))
+
+
+def load_spec():
+    return json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))["servers"][NAME]
 
 
 class TestVerifyUsesInstalledConfig(unittest.TestCase):

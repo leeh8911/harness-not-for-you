@@ -54,14 +54,8 @@ def run_change(args: argparse.Namespace, enabled: bool) -> int:
     agents = parse_agents(args.agents, specs[args.name])
     planner = make_planner(home, args.apply, args.python_bin)
     entry = sync.opt_in_entry(planner, args.name)
-    if enabled:
-        entry["agents"] = sorted(set(entry["agents"]) | agents)
-        sync.sync_mcp(planner, agents)
-    else:
-        entry["agents"] = sorted(set(entry["agents"]) - agents)
-        sync.remove_optional_mcp(planner, agents, args.name)
-        sync.sync_mcp(planner, agents & {"codex"})
-    sync.commit_opt_in_state(planner)
+    entry["agents"] = sorted(set(entry["agents"]) | agents if enabled else set(entry["agents"]) - agents)
+    sync.sync_mcp(planner, agents)
     print(f"=== optional-mcp {'enable' if enabled else 'disable'} {args.name} {','.join(sorted(agents))} ({'APPLY' if args.apply else 'DRY-RUN'}) | home={home} ===")
     for line in planner.actions:
         print(line)
@@ -77,7 +71,8 @@ STATE_TEXT = {
     "outdated": "하네스 등록분이지만 레지스트리와 다름 (sync로 갱신)",
     "foreign": "수동 등록 또는 등록 후 편집됨 (하네스가 건드리지 않음)",
     "absent": "없음",
-    "invalid": "설정 파일을 읽을 수 없음",
+    "invalid": "설정 파일을 읽을 수 없음 (구문 오류 또는 중복 정의)",
+    "unsupported": "TOML 파서가 없어 확인 불가 (Python 3.11 이상 또는 tomli 필요)",
 }
 
 

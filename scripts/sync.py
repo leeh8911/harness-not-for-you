@@ -19,8 +19,11 @@ from typing import Any
 
 try:
     import tomllib
-except ImportError:  # Python 3.10: fall back to a structural scan for conflict detection
-    tomllib = None
+except ImportError:  # Python 3.10: use the tomli package when present; Codex opt-in work stops without a parser
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -334,8 +337,10 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
 
 
 OPT_IN_STATE_KEY = "optional_mcp"
-CODEX_HEADER = re.compile(r'^\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))(?:\.[^\]]*)?\]\s*(?:#.*)?$')
-TOML_KEY = r"""(?:"[^"]*"|'[^']*'|[A-Za-z0-9_-]+)"""
+NO_TOML_PARSER = (
+    "Codex opt-in handling needs a TOML parser (Python 3.11+ tomllib, or the tomli package). "
+    "Nothing was written. Use --agents claude,gemini here, or run with Python 3.11+."
+)
 
 
 def _state_path(home: pathlib.Path) -> pathlib.Path:
@@ -368,21 +373,21 @@ def opt_in_entry(planner: SyncPlanner, name: str) -> dict[str, Any]:
     return opt_in_of(planner).setdefault(name, {"agents": [], "managed": {}})
 
 
-def commit_opt_in_state(planner: SyncPlanner) -> None:
-    """Persist opt-in selection and ownership digests with the planner's own dry-run/apply semantics."""
+def _opt_in_state_item(planner: SyncPlanner) -> tuple[pathlib.Path, str, str] | None:
+    """The state.json write that persists selection and ownership digests, or None when nothing changed."""
     path = _state_path(planner.home)
     cleaned = {
         n: {"agents": sorted(set(v["agents"])), "managed": dict(sorted(v["managed"].items()))}
         for n, v in sorted(opt_in_of(planner).items()) if v["agents"] or v["managed"]
     }
-    state = _read_json_safe(path)
     if cleaned == load_opt_in(planner.home) or (not path.exists() and not cleaned):
-        return
+        return None
+    state = _read_json_safe(path)
     if cleaned:
         state[OPT_IN_STATE_KEY] = cleaned
     else:
         state.pop(OPT_IN_STATE_KEY, None)
-    planner.write_text(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n", "opt-in:state")
+    return path, json.dumps(state, indent=2, ensure_ascii=False) + "\n", "opt-in:state"
 
 
 def _digest(value: Any) -> str:
@@ -432,59 +437,46 @@ def _codex_block_re() -> re.Pattern[str]:
     return re.compile(re.escape(BEGIN_TOML) + r"([\s\S]*?)" + re.escape(END_TOML) + r"\n?", re.MULTILINE)
 
 
-def _codex_chunks(block_inner: str) -> dict[str, str]:
-    """Split the managed block into per-server text (sub-tables stay with their server)."""
-    chunks: dict[str, list[str]] = {}
-    current: list[str] | None = None
-    for line in block_inner.splitlines():
-        m = CODEX_HEADER.match(line.strip())
-        if m:
-            current = chunks.setdefault(m.group(1) or m.group(2), [])
-        if current is not None:
-            current.append(line)
-    return {n: "\n".join(v).strip() for n, v in chunks.items()}
+def _codex_expected(spec: dict[str, Any]) -> dict[str, Any]:
+    """The effective [mcp_servers.<name>] table a correct install parses to."""
+    if spec.get("transport") == "http":
+        return {"url": spec["url"]}
+    command, args = _launch(spec, "codex")
+    table: dict[str, Any] = {"command": command, "args": args}
+    if spec.get("startup_timeout_sec"):
+        table["startup_timeout_sec"] = int(spec["startup_timeout_sec"])
+    if spec.get("env"):
+        table["env"] = dict(spec["env"])
+    return table
 
 
-def _key_path(text: str) -> tuple[str, ...]:
-    return tuple(a or b or c.strip() for a, b, c in re.findall(rf'"([^"]*)"|\'([^\']*)\'|([A-Za-z0-9_-]+)', text))
+def _opt_block_re(name: str) -> re.Pattern[str]:
+    n = re.escape(name)
+    return re.compile(rf"\n?^# BEGIN AGENT-HARNESS OPT-IN MCP {n}\n([\s\S]*?)^# END AGENT-HARNESS OPT-IN MCP {n}\n?", re.MULTILINE)
 
 
-def _scan_toml_servers(text: str) -> tuple[set[str], bool]:
-    """Fallback for Python without tomllib: (names declared under mcp_servers, whether mcp_servers is a root inline table)."""
-    found: set[str] = set()
-    inline_root = False
-    table: tuple[str, ...] = ()
-    header = re.compile(r"^\s*\[\[?\s*(.+?)\s*\]\]?\s*(?:#.*)?$")
-    keyval = re.compile(rf"^\s*({TOML_KEY}(?:\s*\.\s*{TOML_KEY})*)\s*=\s*(.*)$")
-    for line in text.splitlines():
-        h, kv = header.match(line), keyval.match(line)
-        if h:
-            table = _key_path(h.group(1))
-            path = table
-        elif kv:
-            path = table + _key_path(kv.group(1))
-            if path == ("mcp_servers",):
-                inline_root = True
-                found.update(a or b or c for a, b, c in re.findall(rf'"([^"]+)"\s*=|\'([^\']+)\'\s*=|([A-Za-z0-9_-]+)\s*=', kv.group(2)))
-        else:
-            continue
-        if path[:1] == ("mcp_servers",) and len(path) > 1:
-            found.add(path[1])
-    return found, inline_root
+def _codex_opt_block(name: str, spec: dict[str, Any]) -> str:
+    return f"# BEGIN AGENT-HARNESS OPT-IN MCP {name}\n{_codex_chunk(name, spec)}\n# END AGENT-HARNESS OPT-IN MCP {name}\n"
 
 
-def _codex_user_servers(text: str, path: pathlib.Path) -> set[str]:
-    """Servers declared in TOML text under any spelling. Raises ValueError when the file cannot be parsed."""
+def _toml_load(text: str, path: pathlib.Path) -> dict[str, Any]:
     if tomllib is None:
-        names, inline_root = _scan_toml_servers(text)
-        if inline_root:  # [mcp_servers.*] tables cannot be added next to a root inline table
-            raise ValueError(f"{path} defines mcp_servers as an inline table; refusing to add tables. Existing contents preserved.")
-        return names
+        raise ValueError(NO_TOML_PARSER)
     try:
-        servers = tomllib.loads(text).get("mcp_servers")
+        return tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ValueError(f"Invalid TOML in {path}: {exc}. Existing contents preserved.") from exc
-    return set(servers) if isinstance(servers, dict) else set()
+
+
+def _codex_server_table(text: str, path: pathlib.Path, name: str) -> tuple[Any, str | None]:
+    """(effective parsed table for the name, text inside its harness block). The parse covers the whole file."""
+    servers = _toml_load(text, path).get("mcp_servers")
+    found = _opt_block_re(name).search(text)
+    return (servers.get(name) if isinstance(servers, dict) else None), (found.group(1) if found else None)
+
+
+def _codex_owned_digest(table: Any, inner: str) -> str:
+    return _digest({"effective": table, "text": inner.strip()})
 
 
 def _mcp_servers_of(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -493,114 +485,127 @@ def _mcp_servers_of(data: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def mcp_install_state(home: pathlib.Path, name: str, spec: dict[str, Any], agent: str, planner: SyncPlanner | None = None) -> str:
-    """ok | outdated (ours, differs from registry) | foreign (present, not ours or edited) | absent | invalid."""
+    """ok | outdated (ours, differs from registry) | foreign (present, not ours or edited) | absent | invalid | unsupported."""
     managed = (load_opt_in(home) if planner is None else opt_in_of(planner)).get(name, {}).get("managed", {}).get(agent)
     try:
         if agent == "codex":
             tpath = home / ".codex" / "config.toml"
-            text = tpath.read_text(encoding="utf-8") if tpath.exists() else ""
-            found = _codex_block_re().search(text)
-            chunk = _codex_chunks(found.group(1)).get(name) if found else None
-            if chunk is None:
-                outside = _codex_block_re().sub("", text, count=1)
-                return "foreign" if name in _codex_user_servers(outside, tpath) else "absent"
-            current, desired = chunk, _codex_chunk(name, spec).strip()
-        else:
-            tpath = home / ".claude.json" if agent == "claude" else home / ".gemini" / "settings.json"
-            servers = _mcp_servers_of(_read_json_safe(tpath)) if tpath.exists() else {}
-            if servers is None:
-                return "invalid"
-            current, desired = servers.get(name), _format_mcp_json_entry(spec, agent)
-            if current is None:
-                return "absent"
+            if tomllib is None:
+                return "unsupported"
+            table, inner = _codex_server_table(tpath.read_text(encoding="utf-8") if tpath.exists() else "", tpath, name)
+            if inner is None:
+                return "foreign" if table is not None else "absent"
+            if managed != _codex_owned_digest(table, inner):
+                return "foreign"
+            return "ok" if table == _codex_expected(spec) and inner.strip() == _codex_chunk(name, spec) else "outdated"
+        tpath = home / ".claude.json" if agent == "claude" else home / ".gemini" / "settings.json"
+        servers = _mcp_servers_of(_read_json_safe(tpath)) if tpath.exists() else {}
+        if servers is None:
+            return "invalid"
+        current, desired = servers.get(name), _format_mcp_json_entry(spec, agent)
     except (OSError, ValueError):
         return "invalid"
+    if current is None:
+        return "absent"
     if managed is None or _digest(current) != managed:
         return "foreign"
     return "ok" if current == desired else "outdated"
 
 
-def remove_optional_mcp(planner: SyncPlanner, agents: set[str], name: str) -> None:
-    """Remove JSON entries the harness wrote and nobody edited; Codex is handled by sync_mcp's block render."""
-    reg = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))
-    spec = reg["servers"][name]
-    managed = opt_in_entry(planner, name)["managed"]
-    for agent_name, tpath in (("claude", planner.home / ".claude.json"), ("gemini", planner.home / ".gemini" / "settings.json")):
-        if agent_name not in agents or agent_name not in spec.get("targets", []):
-            continue
-        recorded = managed.pop(agent_name, None)
-        data = _read_json_safe(tpath) if tpath.exists() else {}
-        servers = _mcp_servers_of(data)
-        if servers is None or name not in servers:
-            continue
-        if recorded is None or _digest(servers[name]) != recorded:
-            planner.actions.append(f"[keep] mcp:{agent_name}: '{name}' is user-owned or edited after setup; left unchanged")
-            continue
-        del servers[name]
-        planner.write_text(tpath, json.dumps(data, indent=2, ensure_ascii=False) + "\n", f"mcp-remove:{agent_name}")
+def _plan_json_opt_in(planner: SyncPlanner, agent: str, mcp_obj: dict[str, Any], opt_specs: dict[str, dict[str, Any]]) -> None:
+    """Reconcile opt-in entries in memory: add or update what is selected, remove only unedited harness entries."""
+    for name, spec in opt_specs.items():
+        entry = opt_in_entry(planner, name)
+        managed, current = entry["managed"], mcp_obj.get(name)
+        owned = current is not None and managed.get(agent) == _digest(current)
+        if agent in entry["agents"]:
+            desired = _format_mcp_json_entry(spec, agent)
+            if current is None or owned:
+                mcp_obj[name] = desired
+                managed[agent] = _digest(desired)
+            else:
+                planner.actions.append(f"[skip] mcp:{agent}: '{name}' is user-owned or edited after setup; left unchanged")
+        elif owned:
+            del mcp_obj[name]
+            managed.pop(agent)
+        elif current is not None and agent in managed:
+            managed.pop(agent)
+            planner.actions.append(f"[keep] mcp:{agent}: '{name}' was edited after setup; left unchanged")
+        elif current is None:
+            managed.pop(agent, None)
 
 
-def _sync_codex_mcp(planner: SyncPlanner, selected: dict[str, dict[str, Any]], opt_names: set[str]) -> None:
-    tpath = planner.home / ".codex" / "config.toml"
-    existing = tpath.read_text(encoding="utf-8") if tpath.exists() else ""
-    pat = _codex_block_re()
-    found = pat.search(existing)
-    old_chunks = _codex_chunks(found.group(1)) if found else {}
-    outside = pat.sub("", existing, count=1)
-    involved = bool(opt_names & (selected.keys() | old_chunks.keys()))
-    user_names = _codex_user_servers(outside, tpath) if involved else set()
-    chunks: list[str] = []
-    for name, spec in selected.items():
-        text = _codex_chunk(name, spec).strip()
-        if not spec.get("opt_in"):
-            chunks.append(text)
+def _plan_codex_opt_in(planner: SyncPlanner, text: str, tpath: pathlib.Path, specs: dict[str, dict[str, Any]]) -> tuple[str, dict[str, Any], bool]:
+    """Return (new text, {name: expected table or None when removed}, involved). Ownership comes from the parsed file."""
+    changes: dict[str, Any] = {}
+    involved = False
+    for name, spec in specs.items():
+        entry = opt_in_entry(planner, name)
+        managed, selected = entry["managed"], "codex" in entry["agents"]
+        pat = _opt_block_re(name)
+        if not (selected or "codex" in managed or pat.search(text)):
             continue
-        managed = opt_in_entry(planner, name)["managed"]
-        if name in user_names:
-            planner.actions.append(f"[skip] mcp:codex: '{name}' already defined outside the managed block; left unchanged")
-        elif name in old_chunks and _digest(old_chunks[name]) != managed.get("codex"):
-            chunks.append(old_chunks[name])
-            planner.actions.append(f"[skip] mcp:codex: '{name}' was edited or not written by the harness; kept as is")
+        involved = True
+        table, inner = _codex_server_table(text, tpath, name)
+        owned = inner is not None and managed.get("codex") == _codex_owned_digest(table, inner)
+        if selected:
+            if inner is None and table is None:
+                if text and not text.endswith("\n"):
+                    text += "\n"
+                text += ("\n" if text else "") + _codex_opt_block(name, spec)
+            elif owned:
+                block = _codex_opt_block(name, spec)
+                text = pat.sub(lambda m: ("\n" if m.group(0).startswith("\n") else "") + block, text, count=1)
+            else:
+                planner.actions.append(f"[skip] mcp:codex: '{name}' is user-owned or edited after setup; left unchanged")
+                continue
+            managed["codex"] = _codex_owned_digest(_codex_expected(spec), _codex_chunk(name, spec))
+            changes[name] = _codex_expected(spec)
+        elif owned:
+            text = pat.sub("", text, count=1)
+            managed.pop("codex")
+            changes[name] = None
         else:
-            chunks.append(text)
-            managed["codex"] = _digest(text)
-    for name in opt_names - selected.keys():  # deselected: drop only what the harness wrote and nobody edited
-        if name not in old_chunks:
-            continue
-        managed = opt_in_entry(planner, name)["managed"]
-        if _digest(old_chunks[name]) == managed.get("codex"):
             managed.pop("codex", None)
-        else:
-            chunks.append(old_chunks[name])
-            planner.actions.append(f"[keep] mcp:codex: '{name}' was edited or not written by the harness; left unchanged")
-    block = _render_codex_block(chunks) if chunks else ""
-    if found:
-        updated = pat.sub(lambda _: block, existing, count=1)
-    else:
-        sep = "\n" if existing and existing.endswith("\n") else ("\n\n" if existing else "")
-        updated = f"{existing}{sep}{block}"
-    if involved and tomllib is not None:
-        try:
-            tomllib.loads(updated)
-        except tomllib.TOMLDecodeError as exc:
-            raise ValueError(f"Refusing to write invalid TOML to {tpath}: {exc}. Existing contents preserved.") from exc
-    planner.write_text(tpath, updated, "mcp:codex")
+            if inner is not None or table is not None:
+                planner.actions.append(f"[keep] mcp:codex: '{name}' is user-owned or edited after setup; left unchanged")
+    return text, changes, involved
+
+
+def _check_codex_result(before_text: str, after_text: str, tpath: pathlib.Path, changes: dict[str, Any], base: set[str]) -> None:
+    """Refuse to write unless the parsed result differs from the original only in the servers we meant to change."""
+    before, after = _toml_load(before_text, tpath), _toml_load(after_text, tpath)
+
+    def rest(data: dict[str, Any]) -> dict[str, Any]:
+        servers = data.get("mcp_servers")
+        kept = {k: v for k, v in servers.items() if k not in changes and k not in base} if isinstance(servers, dict) else servers
+        return {**data, "mcp_servers": kept}
+
+    if rest(before) != rest(after):
+        raise ValueError(f"Refusing to change {tpath}: the update would alter other settings. Nothing was written.")
+    servers = after.get("mcp_servers") if isinstance(after.get("mcp_servers"), dict) else {}
+    for name, expected in changes.items():
+        if servers.get(name) != expected:
+            raise ValueError(f"Refusing to change {tpath}: '{name}' would not parse to the intended configuration. Nothing was written.")
 
 
 def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
+    """Plan every target first (any ValueError aborts before a write), then write state, then the config files."""
     reg = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))
     servers = reg.get("servers", {})
     opt = opt_in_of(planner)
-    opt_names = {n for n, sp in servers.items() if sp.get("opt_in")}
 
     def enabled_for(agent_name: str) -> dict[str, dict[str, Any]]:
         return {
             name: spec
             for name, spec in servers.items()
-            if agent_name in spec.get("targets", [])
-            and (spec.get("enabled") or (spec.get("opt_in") and agent_name in opt.get(name, {}).get("agents", [])))
+            if agent_name in spec.get("targets", []) and spec.get("enabled")
         }
 
+    def opt_specs_for(agent_name: str) -> dict[str, dict[str, Any]]:
+        return {n: sp for n, sp in servers.items() if sp.get("opt_in") and agent_name in sp.get("targets", [])}
+
+    pending: list[tuple[pathlib.Path, str, str]] = []
     # JSON targets: Claude (~/.claude.json mcpServers), Gemini (~/.gemini/settings.json), Antigravity (~/.gemini/config/mcp_config.json)
     json_targets = [
         ("claude", planner.home / ".claude.json"),
@@ -610,35 +615,45 @@ def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
     for agent_name, tpath in json_targets:
         if agent_name not in agents:
             continue
-        selected = enabled_for(agent_name)
-        if not selected:
+        selected, opt_specs = enabled_for(agent_name), opt_specs_for(agent_name)
+        involved = any(agent_name in opt.get(n, {}).get("agents", []) or agent_name in opt.get(n, {}).get("managed", {}) for n in opt_specs)
+        if not selected and not involved:
             continue
         data = _read_json_safe(tpath)
         mcp_obj = data.get("mcpServers")
         if not isinstance(mcp_obj, dict):
+            if involved and mcp_obj is not None:
+                raise ValueError(f"mcpServers in {tpath} is not an object; refusing to replace it. Nothing was written.")
             mcp_obj = {}
         for name, spec in selected.items():
-            entry = _format_mcp_json_entry(spec, agent_name)
-            if spec.get("opt_in"):
-                managed = opt_in_entry(planner, name)["managed"]
-                current = mcp_obj.get(name)
-                if current is not None and _digest(current) != managed.get(agent_name):
-                    planner.actions.append(f"[skip] mcp:{agent_name}: '{name}' is user-owned or edited after setup; left unchanged")
-                    continue
-                managed[agent_name] = _digest(entry)
-            mcp_obj[name] = entry
+            mcp_obj[name] = _format_mcp_json_entry(spec, agent_name)
+        _plan_json_opt_in(planner, agent_name, mcp_obj, opt_specs)
         data["mcpServers"] = mcp_obj
-        planner.write_text(
-            tpath,
-            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-            f"mcp:{agent_name}",
-        )
+        pending.append((tpath, json.dumps(data, indent=2, ensure_ascii=False) + "\n", f"mcp:{agent_name}"))
 
-    # Codex (~/.codex/config.toml): managed TOML block to preserve all existing sections & comments
+    # Codex (~/.codex/config.toml): the shared block keeps base servers; each opt-in server has its own marker block.
     if "codex" in agents:
-        selected = enabled_for("codex")
-        if selected:
-            _sync_codex_mcp(planner, selected, opt_names & {n for n in opt_names if "codex" in servers[n].get("targets", [])})
+        tpath = planner.home / ".codex" / "config.toml"
+        existing = tpath.read_text(encoding="utf-8") if tpath.exists() else ""
+        base = enabled_for("codex")
+        text = existing
+        if base:
+            block = _render_codex_block([_codex_chunk(n, sp) for n, sp in base.items()])
+            pat = _codex_block_re()
+            if pat.search(existing):
+                text = pat.sub(lambda _: block, existing, count=1)
+            else:
+                sep = "\n" if existing and existing.endswith("\n") else ("\n\n" if existing else "")
+                text = f"{existing}{sep}{block}"
+        text, changes, involved = _plan_codex_opt_in(planner, text, tpath, opt_specs_for("codex"))
+        if involved:
+            _check_codex_result(existing, text, tpath, changes, set(base))
+        if base or text != existing:
+            pending.append((tpath, text, "mcp:codex"))
+
+    state_item = _opt_in_state_item(planner)
+    for path, content, label in ([state_item] if state_item else []) + pending:
+        planner.write_text(path, content, label)  # state first: a half-finished run stays recoverable
 
 
 def render_models_ts(models: dict[str, Any]) -> str:
@@ -718,7 +733,6 @@ def render(planner: SyncPlanner, agents: set[str], components: set[str]) -> None
         sync_hooks(planner, agents)
     if "mcp" in components:
         sync_mcp(planner, agents)
-        commit_opt_in_state(planner)
     if "workflows" in components:
         sync_workflows(planner, agents)
 
