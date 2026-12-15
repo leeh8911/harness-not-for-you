@@ -270,7 +270,7 @@ def main() -> int:
             return run_verify(args)
         return run_status(args)
     except (ValueError, OSError) as exc:
-        print(f"[optional-mcp] {exc} (변경은 되돌렸습니다)", file=sys.stderr)
+        print(f"[optional-mcp] {exc}", file=sys.stderr)
         return 1
 
 

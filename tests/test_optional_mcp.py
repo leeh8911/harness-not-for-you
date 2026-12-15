@@ -498,6 +498,16 @@ def failing_write(filename):
 
 
 class TestScopedWrites(unittest.TestCase):
+    def test_disable_keeps_deleted_config_absent(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            args = (NAME, "--agents", "claude", "--home", td, "--apply")
+            self.assertEqual(cli("enable", *args)[0], 0)
+            path = home / ".claude.json"
+            path.unlink()
+            self.assertEqual(cli("disable", *args)[0], 0)
+            self.assertFalse(path.exists())
+
     def test_array_or_null_mcp_servers_is_never_replaced(self):
         with tempfile.TemporaryDirectory() as td:
             home = seeded_home(td)
@@ -615,6 +625,7 @@ class TestWriteFailures(unittest.TestCase):
                     code, err = cli("enable", NAME, "--home", td, "--apply")
                 self.assertEqual(code, 1, err)
                 self.assertIn("injected write failure", err)
+                self.assertNotIn("변경은 되돌렸습니다", err)
                 self.assertEqual({p: v[0] for p, v in before.items()}, {p: v[0] for p, v in stamps(home).items()})
                 self.assertEqual(cli("enable", NAME, "--home", td, "--apply")[0], 0)
                 self.assertEqual(run(OPT, "verify", NAME, "--home", td, "--no-handshake").returncode, 0)

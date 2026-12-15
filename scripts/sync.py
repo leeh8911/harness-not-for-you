@@ -667,7 +667,10 @@ def sync_mcp(planner: SyncPlanner, agents: set[str], opt_in_only: bool = False) 
             raise ValueError(f"mcpServers in {tpath} is not an object; refusing to replace it. Nothing was written.")
         for name, spec in selected.items():
             mcp_obj[name] = _format_mcp_json_entry(spec, agent_name)
+        previous = mcp_obj.copy()
         _plan_json_opt_in(planner, agent_name, mcp_obj, opt_specs)
+        if opt_in_only and previous == mcp_obj:
+            continue
         data["mcpServers"] = mcp_obj
         pending.append((tpath, json.dumps(data, indent=2, ensure_ascii=False) + "\n", f"mcp:{agent_name}", False))
 
