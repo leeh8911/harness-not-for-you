@@ -7,8 +7,9 @@
 - 대상은 Claude Code, Codex, Gemini CLI입니다. Antigravity는 업스트림이 지원하지 않아 제외했습니다.
 - 훅은 설치하지 않습니다. 업스트림의 `context-mode setup`과 네이티브 플러그인은 훅과 지침 파일까지 건드리므로 쓰지 않습니다. RTK 훅과 충돌하지 않습니다.
 - 버전은 `mcp/registry.json`에서 `context-mode@2.2.20`으로 고정했습니다. 올릴 때는 PR로 바꿉니다.
-- 켜짐 여부는 머신별로 `~/.agent-harness/state.json`의 `optional_mcp`에 기록합니다. 자동 동기화가 이 값을 유지하고, 저장소에는 `enabled: false`로 남습니다.
-- 사용자가 직접 만든 `context-mode` 항목은 덮어쓰거나 지우지 않습니다. 충돌하면 `[skip]`으로 알립니다.
+- 켜짐 여부는 머신별, **에이전트별**로 `~/.agent-harness/state.json`의 `optional_mcp`에 기록합니다. Codex만 켜면 이후 전체 동기화에서도 Claude와 Gemini는 켜지지 않고, 일부만 끄면 나머지 상태가 남습니다. 저장소에는 `enabled: false`로 남습니다.
+- 소유 판정은 패키지 이름이 아니라 **하네스가 쓴 구성의 해시**로 합니다. 하네스는 에이전트마다 기록한 내용의 SHA-256을 `state.json`에 남기고, 현재 항목이 그 해시와 같을 때만 자기 것으로 봅니다. 다른 버전(예: 2.2.19)이나 `env`를 넣어 수동 등록한 항목, 등록 후 사용자가 고친 항목은 동기화에서 덮어쓰지 않고 `disable`에서 지우지 않습니다(`[skip]`, `[keep]`으로 알립니다). 레지스트리의 고정 버전이 바뀌면 고치지 않은 항목만 갱신합니다.
+- Codex의 `config.toml`은 구조를 파싱해 `[mcp_servers."context-mode"]`, 점 표기, 인라인 표 등 모든 표기를 사용자 정의로 인식합니다. 쓰기 전 기존 파일이 파싱되는지, 쓴 결과가 유효한 TOML인지 확인하고 실패하면 아무것도 쓰지 않습니다. Python 3.10(`tomllib` 없음)에서는 구조 스캔으로 충돌을 감지하고 루트 인라인 표는 거부하지만, 쓴 결과의 전체 문법 검증은 하지 않습니다.
 - 에이전트별 명령은 `context-mode server --agent <claude-code|codex|gemini>`입니다. Windows에서는 `cmd /c npx ...`로 감쌉니다. `.cmd` 파일을 직접 실행하지 못하기 때문입니다. Codex에는 첫 실행의 npx 다운로드를 고려해 `startup_timeout_sec = 60`을 넣습니다.
 
 ## 사용 순서
@@ -20,13 +21,13 @@ python3 scripts/optional_mcp.py enable context-mode            # 1. 미리보기
 python3 scripts/optional_mcp.py enable context-mode --apply    # 2. 적용 (변경 파일 백업)
 python3 scripts/optional_mcp.py verify context-mode            # 3. 등록, 훅 부재, 실제 MCP 호출 확인
 python3 scripts/optional_mcp.py disable context-mode --apply   # 되돌리기 (하네스가 쓴 항목만 제거)
-python3 scripts/optional_mcp.py status
+python3 scripts/optional_mcp.py status                          # 에이전트별 켜짐과 설치 상태
 ```
 
-- `--agents claude,codex`처럼 대상을 줄일 수 있습니다. `--home <임시 경로>`로 격리 환경에서 먼저 시험할 수 있습니다.
-- `verify`는 임시 HOME에서 서버를 실제로 띄워 `initialize`, `tools/list`를 호출합니다. 실제 `~/.context-mode`에는 쓰지 않습니다. `--no-handshake`로 건너뛸 수 있습니다.
+- `--agents claude,codex`처럼 대상을 줄일 수 있습니다. `enable`은 선택한 에이전트를 기존 선택에 더하고, `disable`은 선택한 에이전트만 뺍니다. `--home <임시 경로>`로 격리 환경에서 먼저 시험할 수 있습니다.
+- `verify`는 **설치된 구성부터** 확인합니다. 켜진 에이전트마다 설정 파일에 하네스가 쓴 항목이 있고, 수정되지 않았으며, 레지스트리와 같을 때만 서버를 띄웁니다. 항목이 없거나 수동 등록, 편집, 버전 불일치이면 실행하지 않고 실패로 보고합니다. 그래서 사용자가 지정한 임의 명령은 실행되지 않습니다. 서버는 임시 HOME에서 띄워 `initialize`, `tools/list`를 호출하며 실제 `~/.context-mode`에는 쓰지 않습니다. 필수 도구(`ctx_execute`, `ctx_index`, `ctx_search`)가 없으면 실패입니다. `--no-handshake`로 서버 호출만 건너뛸 수 있습니다.
 - 적용 후에는 새 세션에서 도구가 보이는지 확인합니다. 세션이 시작될 때 설정을 읽기 때문입니다.
-- Windows와 WSL은 각자 켜야 합니다. WSL에서는 에이전트가 쓰는 PATH의 `node`가 24.15 이상이어야 합니다. 로그인 셸의 24.14에서는 `EBADENGINE` 경고와 함께 기동했고, 비로그인 셸의 Node 12에서는 실패했습니다.
+- Windows와 WSL은 각자 켜야 합니다. WSL에서는 에이전트가 쓰는 PATH의 `node`가 24.15 이상이어야 합니다. 확인한 사실: 로그인 셸의 Node 24.14에서 서버는 `EBADENGINE` 경고와 함께 기동하지만 `tools/list`에 `ctx_doctor` 하나만 나옵니다. 이 상태는 쓸 수 없으며 `verify`가 필수 도구 누락으로 실패시킵니다. 비로그인 셸의 Node 12는 문법 오류로 기동하지 못합니다.
 
 ## 쓰는 방법
 
@@ -61,7 +62,7 @@ python3 scripts/optional_mcp.py status
 
 - RTK 0.21.1의 `log` 요약은 planner_control을 ERROR 9,932건, WARN 25건, INFO 0건으로 보고했습니다. 실제는 ERROR 0, WARN 4,405, INFO 5,552입니다. bridge의 ERROR도 6,378건으로 보고했고 실제는 6,350입니다. 상태값 분포와 시간 길이는 출력에서 구할 수 없습니다.
 - 알고 있는 `grep/awk`는 이미 작아서 context-mode가 출력량을 더 줄이지 않았습니다. context-mode의 이점은 표준 CLI로 풀기 어려운 분석을 코드로 처리하고, 실수로 대용량을 통째로 읽는 일을 피하는 쪽입니다.
-- 서버 시작은 1,582 ms(1회), `tools/list` 스키마는 7,496 B(약 1,874 토큰 추정)입니다. 도구 9개가 등록되는 세션마다 드는 고정 비용입니다. 이 비용은 세션에서 7.5 KB 이상의 출력을 한 번 이상 피할 때부터 상쇄됩니다.
+- 서버 시작은 1,582 ms(1회)이고 `tools/list` 응답은 7,496 B입니다. 이 값은 도구 정의의 **바이트 크기**이며, 모델이 실제로 청구받는 토큰 수와 같다는 근거는 없습니다. 토큰화 방식, 클라이언트의 도구 지연 로드와 프롬프트 캐시에 따라 달라지므로 실제 토큰 비용은 측정하지 않았고 손익분기도 계산하지 않았습니다.
 
 **검색형 질문** (T5: native_exec의 WARN 7줄, T6: planner_control의 `execution_rollout` WARN 11줄)
 
