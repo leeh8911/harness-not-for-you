@@ -19,7 +19,7 @@ cd ~/.harness-not-for-you
 
 다음 항목을 확인하고 사용자에게 요약합니다.
 1. OS 구분: Windows 호스트 / WSL(Linux) / macOS
-2. Python 3.11+ 실행 경로 확인 (`python3 --version` 또는 Windows `py -3 --version` / Codex 런타임 Python)
+2. Python 3.11 이상을 권장합니다. Ubuntu-22.04에서는 기본 Python 3.10으로도 동기화와 테스트를 확인했습니다. `python3 --version` 또는 Windows `py -3 --version`으로 확인합니다.
 3. 존재하는 에이전트 설정 디렉터리 확인:
    - Claude Code: `~/.claude/`
    - OpenAI Codex: `~/.codex/`
@@ -36,7 +36,7 @@ cd ~/.harness-not-for-you
 실제 파일을 쓰기 전에 반드시 `--dry-run`과 `--diff`를 실행해 변경 대상을 사용자에게 제시합니다.
 
 ```bash
-python3 scripts/sync.py --dry-run
+python3 scripts/sync.py --dry-run --diff
 ```
 
 사용자에게 아래 선택지를 명확히 확인합니다(사용자가 이미 전체 적용을 명시적으로 지시했다면 생략 가능):
@@ -86,8 +86,31 @@ python3 -m unittest discover -s tests -v
   ```bash
   python3 scripts/propose.py --topic "<slug>" --title "<변경 요약>"
   ```
-- **버전 상승 시 자동 동기화**: `SessionStart` / `UserPromptSubmit`에 등록된 `auto_sync.py`가 `origin/main`의 `VERSION` 상승을 감지하면 로컬이 `main` clean 상태일 때 자동으로 `git pull --ff-only` 후 `sync.py --apply --backup`을 실행합니다.
-  - 즉시 수동 확인: `python3 ~/.agent-harness/hooks/auto_sync.py --force`
+
+### 한 번에 업데이트하기
+
+Windows와 로컬 WSL Ubuntu-22.04의 기본 사용자에 하네스가 이미 설치돼 있다면 **둘 중 한 곳에서 한 번만** 실행합니다. 평소에는 세션 훅이 버전 상승을 감지해 실행합니다. 바로 업데이트하거나 같은 버전의 파일을 복구하려면 다음 명령을 사용합니다.
+
+Windows PowerShell에서는 기존 설치 때 등록한 Python을 사용합니다.
+
+```powershell
+$py = (Get-Content -Raw "$HOME/.agent-harness/state.json" | ConvertFrom-Json).python_bin
+& $py -B "$HOME/.agent-harness/hooks/auto_sync.py" --force
+```
+
+WSL에서는 다음과 같이 실행합니다.
+
+```bash
+python3 -B ~/.agent-harness/hooks/auto_sync.py --force
+```
+
+- 두 환경에 최초 설치가 끝나 있어야 합니다. 각자의 `~/.agent-harness/state.json`에 등록된 원본 저장소, 홈과 Python을 사용합니다. WSL 기본 사용자는 `wsl.exe -d Ubuntu-22.04 -- id -un`으로 확인합니다. WSL에서 Windows 실행 파일을 호출할 수 있어야 합니다. 다른 배포판과 원격 장비에는 적용하지 않습니다.
+- 두 저장소 모두 로컬 변경이 없는 `main`이어야 합니다. 시작한 쪽이 `origin/main`의 커밋을 정하고 상대편은 그 커밋까지 fast-forward합니다. 상대편에서 `--local-only`로 재귀 호출을 막습니다. 기존 사용자 설정과 관리 블록 밖의 메모를 보존하고 바뀌는 파일은 각 홈의 `~/.agent-harness-backups/`에 백업합니다.
+- 양쪽의 `[verified]` 두 줄에 같은 버전과 커밋이 있어야 합니다. 각 환경에서 지침, 스킬, 훅, MCP 설정과 렌더링한 T3 워크플로우를 다시 비교합니다. Python 경로처럼 환경마다 다른 값은 각 환경의 기대값과 비교합니다. 세션에 이미 읽힌 설정은 새 세션에서 확인합니다.
+- 상대편부터 적용하므로 한쪽만 성공할 수 있습니다. 명령이 실패하면 종료 코드는 0이 아닙니다. 완료된 쪽과 오류를 확인하고, 작업 중인 브랜치나 로컬 편집은 보존한 채 문제를 해결한 뒤 어느 쪽에서든 위 명령을 다시 실행합니다. 세션 훅은 문제를 알리고 작업을 계속합니다. 이전 버전의 훅으로 처음 전환할 때는 기존 훅이 오류나 검증 결과를 숨길 수 있습니다. 그때는 최신 `main`에서 `python3 -B scripts/bootstrap.py --apply --backup`을 한 번 실행하면 됩니다.
+- 한쪽만 설치된 환경은 해당 환경만 갱신합니다. 한 번 연결된 상대편을 찾지 못하면 오류로 처리합니다. 한쪽에만 적용하려면 `--local-only`를 명시합니다. `sync.py --only`나 `--agents`로 일부만 선택하면 이번 작업만 해당 환경에 한정하며 기존 전체 설치 기록은 유지합니다. 다른 홈을 지정한 `--home`은 격리되고, 통합 테스트에서만 `--peer-home`으로 다른 임시 홈을 지정합니다.
+- 설치 전에는 저장소에서 `python3 -B scripts/sync.py --dry-run --diff`로 양쪽 변경 대상을 봅니다. 이 명령은 저장소나 설치 파일을 갱신하지 않습니다. 개인 설정이 섞인 JSON과 TOML은 경로만 표시합니다. Windows에서는 등록한 Python으로 실행합니다. 실제 설치본을 건드리지 않고 두 방향을 재현하려면 Windows 저장소에서 `python -B tests/paired_update.py`를 실행합니다. 임시 Git 원격 저장소와 임시 홈 두 곳을 사용합니다.
+
 
 ---
 

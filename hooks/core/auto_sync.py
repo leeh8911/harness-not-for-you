@@ -3,7 +3,7 @@
 
 Runs fast (~3ms) when within TTL, checks origin/main VERSION on SessionStart / UserPromptSubmit,
 and automatically fast-forward pulls + runs sync.py --apply --backup when VERSION increases.
-Always fail-open on network/git errors so it never blocks agent work.
+Hooks report errors without blocking agent work. The CLI returns a nonzero status.
 """
 
 from __future__ import annotations
@@ -85,16 +85,18 @@ def check_and_sync(
     ttl_sec: int | None = None,
     remote: str = "origin",
     branch: str = "main",
+    peer_home: str | None = None,
+    local_only: bool = False,
 ) -> str | None:
     state_path = home / ".agent-harness" / "state.json"
     state = _read_state(state_path)
     repo_str = state.get("repo_dir")
     if not repo_str:
-        return None
+        raise RuntimeError("Installation state missing. Bootstrap this environment first.")
 
     repo = pathlib.Path(repo_str)
     if not (repo / ".git").exists():
-        return None
+        raise RuntimeError("The recorded checkout is unavailable.")
 
     now = time.time()
     effective_ttl = ttl_sec if ttl_sec is not None else int(state.get("auto_sync_ttl_sec", DEFAULT_TTL_SEC))
@@ -106,37 +108,34 @@ def check_and_sync(
     state["last_checked_at"] = now
     _write_state(state_path, state)
 
-    try:
-        fetch = _git(repo, "fetch", remote, branch, "--quiet", timeout=FETCH_TIMEOUT_SEC)
-    except (OSError, subprocess.SubprocessError):
-        return None
+    fetch = _git(repo, "fetch", remote, branch, "--quiet", timeout=FETCH_TIMEOUT_SEC)
     if fetch.returncode != 0:
-        return None
+        raise RuntimeError("Could not fetch the release. Installation unchanged.")
 
     ver_proc = _git(repo, "show", f"{remote}/{branch}:VERSION")
     if ver_proc.returncode != 0:
-        return None
+        raise RuntimeError("Cannot read the release VERSION.")
     remote_version = ver_proc.stdout.strip()
     local_version = str(state.get("synced_version") or "0.0.0").strip()
 
-    if parse_semver(remote_version) <= parse_semver(local_version):
+    if parse_semver(remote_version) < parse_semver(local_version):
+        raise RuntimeError("Remote version is older than the installation. Refusing downgrade.")
+    if not force and remote_version == local_version:
         return None
 
     # Safety check: never overwrite dirty worktree or non-main feature branch
     cur_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    dirty = bool(_git(repo, "status", "--porcelain").stdout.strip())
-    if cur_branch != branch or dirty:
-        return (
+    status = _git(repo, "status", "--porcelain")
+    if cur_branch != branch or status.returncode or status.stdout.strip():
+        raise RuntimeError(
             f"[harness-auto-sync] New harness version v{remote_version} available "
             f"(current v{local_version}), skipped auto-pull because {repo} is on branch '{cur_branch}' or has local edits."
         )
 
-    pull = _git(repo, "pull", "--ff-only", remote, branch, timeout=10)
-    if pull.returncode != 0:
-        return (
-            f"[harness-auto-sync] New harness version v{remote_version} available, "
-            f"but git pull --ff-only failed; sync manually from {repo}."
-        )
+    target = _git(repo, "rev-parse", f"{remote}/{branch}").stdout.strip()
+    pull = _git(repo, "merge", "--ff-only", target, timeout=10)
+    if pull.returncode or _git(repo, "rev-parse", "HEAD").stdout.strip() != target:
+        raise RuntimeError("Checkout cannot fast-forward to the exact release. Local commits were preserved.")
 
     sync_script = repo / "scripts" / "sync.py"
     python_bin = str(state.get("python_bin") or sys.executable)
@@ -158,14 +157,19 @@ def check_and_sync(
         "--python-bin",
         python_bin,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    if peer_home:
+        cmd.extend(["--peer-home", peer_home])
+    if local_only:
+        cmd.append("--local-only")
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         env={**os.environ, "PYTHONUTF8": "1"}, check=False)
+    verified = [s for s in res.stdout.splitlines() if s.startswith("[verified]")]
     if res.returncode != 0:
-        return f"[harness-auto-sync] Pulled v{remote_version} but sync.py failed (rc={res.returncode})."
+        errors = [s for s in res.stderr.splitlines() if s.startswith(("[peer]", "[sync]"))]
+        details = " ".join([*verified, *errors])
+        raise RuntimeError(f"v{remote_version} sync incomplete. {details} Retry with --force.")
 
-    return (
-        f"[harness-auto-sync] Automatically updated local agent harness "
-        f"v{local_version} -> v{remote_version} from {remote}/{branch}."
-    )
+    return "\n".join([f"[harness-auto-sync] v{local_version} -> v{remote_version} from {remote}/{branch}.", *verified])
 
 
 def main() -> int:
@@ -173,7 +177,10 @@ def main() -> int:
     parser.add_argument("--agent", choices=["cli", "claude", "codex", "gemini", "antigravity"], default="cli")
     parser.add_argument("--event", default="SessionStart")
     parser.add_argument("--home", default=None)
-    parser.add_argument("--force", action="store_true", help="Ignore TTL and check remote immediately.")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--peer-home", help="Absolute peer HOME for paired integration tests.")
+    scope.add_argument("--local-only", action="store_true", help="Update only this installation.")
+    parser.add_argument("--force", action="store_true", help="Reconcile and verify even at the current version.")
     parser.add_argument("--ttl", type=int, default=None, help="Override check TTL in seconds.")
     args = parser.parse_args()
 
@@ -186,10 +193,14 @@ def main() -> int:
 
     home = pathlib.Path(args.home).expanduser().resolve() if args.home else pathlib.Path.home()
     try:
-        notice = check_and_sync(home=home, force=args.force, ttl_sec=args.ttl)
-    except Exception:
-        # Auto-sync must ALWAYS fail-open so it never breaks a user session
-        notice = None
+        notice = check_and_sync(home=home, force=args.force, ttl_sec=args.ttl,
+                                peer_home=args.peer_home, local_only=args.local_only)
+    except Exception as exc:
+        # Hooks report problems without blocking the session. The update CLI must fail.
+        notice = f"[harness-auto-sync] {exc}"
+        if args.agent == "cli":
+            print(notice, file=sys.stderr)
+            return 1
 
     return emit_notice(args.agent, notice)
 

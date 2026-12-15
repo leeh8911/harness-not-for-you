@@ -11,6 +11,38 @@ VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.py"
 
 
 class TestSync(unittest.TestCase):
+    def test_partial_sync_preserves_full_scope_and_unmanaged_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            cmd = [sys.executable, "-B", str(SYNC_SCRIPT), "--home", td]
+            subprocess.run([*cmd, "--apply"], capture_output=True, check=True)
+            state = home / ".agent-harness/state.json"
+            before = state.read_bytes()
+            skill = home / ".agents/skills/autonomous-dev/SKILL.md"
+            local = skill.with_name("notes.md")
+            local.write_text("user notes")
+            skill.write_text("stale")
+            stale = subprocess.run([*cmd, "--check"], capture_output=True, text=True)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("skill:shared/autonomous-dev", stale.stderr)
+            subprocess.run([*cmd, "--apply", "--only", "skills", "--backup"], capture_output=True, check=True)
+            self.assertEqual(before, state.read_bytes())
+            self.assertEqual(local.read_text(), "user notes")
+            subprocess.run([*cmd, "--check"], capture_output=True, check=True)
+
+    def test_json_format_is_preserved_and_config_values_do_not_leak_in_diff(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = pathlib.Path(td) / ".claude.json"
+            config.write_text('{"localData":"PRIVATE_VALUE"}')
+            cmd = [sys.executable, "-B", str(SYNC_SCRIPT), "--home", td]
+            preview = subprocess.run([*cmd, "--dry-run", "--diff"], capture_output=True, text=True, check=True)
+            self.assertNotIn("PRIVATE_VALUE", preview.stdout)
+            subprocess.run([*cmd, "--apply"], capture_output=True, check=True)
+            compact = json.dumps(json.loads(config.read_text(encoding="utf-8")))
+            config.write_text(compact)
+            subprocess.run([*cmd, "--check"], capture_output=True, check=True)
+            self.assertEqual(compact, config.read_text())
+
     def test_dry_run_does_not_write_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)

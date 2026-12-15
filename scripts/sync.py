@@ -42,8 +42,9 @@ class SyncPlanner:
         self.backup = backup
         self.show_diff = show_diff
         self.python_bin = python_bin
-        self.backup_root = home / ".agent-harness-backups" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.backup_root = home / ".agent-harness-backups" / dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.actions: list[str] = []
+        self.changes: list[str] = []
 
     def _backup_file(self, path: pathlib.Path) -> None:
         if not self.backup or not path.exists():
@@ -55,21 +56,24 @@ class SyncPlanner:
         dest = self.backup_root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         if path.is_dir():
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(path, dest)
+            shutil.copytree(path, dest, dirs_exist_ok=True)
         else:
-            shutil.copy2(path, dest)
+            if not dest.exists():
+                shutil.copy2(path, dest)
 
     def write_text(self, target: pathlib.Path, new_text: str, label: str) -> None:
         old_text = target.read_text(encoding="utf-8") if target.exists() else None
-        if old_text == new_text:
+        if old_text == new_text or (
+            target.suffix == ".json" and old_text and old_text.strip()
+            and json.loads(old_text) == json.loads(new_text)
+        ):
             self.actions.append(f"[unchanged] {label}: {target}")
             return
 
         status = "create" if old_text is None else "update"
+        self.changes.append(label)
         self.actions.append(f"[{status}] {label}: {target}")
-        if self.show_diff and old_text is not None:
+        if self.show_diff and old_text is not None and target.suffix not in {".json", ".toml"}:
             diff = difflib.unified_diff(
                 old_text.splitlines(keepends=True),
                 new_text.splitlines(keepends=True),
@@ -102,13 +106,12 @@ class SyncPlanner:
             return
 
         status = "create" if not dst_dir.exists() else "update"
+        self.changes.append(label)
         self.actions.append(f"[{status}] {label}: {dst_dir}")
         if self.apply:
             self._backup_file(dst_dir)
-            if dst_dir.exists():
-                shutil.rmtree(dst_dir)
             dst_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src_dir, dst_dir)
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
 
 def render_managed_markdown(existing: str | None, body: str) -> str:
@@ -189,8 +192,13 @@ def _read_json_safe(path: pathlib.Path) -> dict[str, Any]:
     raw = path.read_text(encoding="utf-8").strip()
     if not raw:
         return {}
-    data = json.loads(raw)
-    return data if isinstance(data, dict) else {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {path} at line {exc.lineno}. Existing contents preserved.") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object at {path}. Existing contents preserved.")
+    return data
 
 
 def _hook_cmd(python_bin: str, script_path: pathlib.Path, agent: str, event: str) -> str:
@@ -429,7 +437,7 @@ def _git_output(*args: str) -> str:
         return ""
 
 
-def write_harness_state(planner: SyncPlanner, agents_arg: str, components_arg: str) -> None:
+def write_harness_state(planner: SyncPlanner, agents_arg: str, components_arg: str, paired: bool) -> None:
     ver_file = REPO_ROOT / "VERSION"
     version = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else "0.1.0"
     state_path = planner.home / ".agent-harness" / "state.json"
@@ -444,9 +452,11 @@ def write_harness_state(planner: SyncPlanner, agents_arg: str, components_arg: s
         "python_bin": planner.python_bin,
         "auto_sync_ttl_sec": int(existing.get("auto_sync_ttl_sec", 300)),
     }
+    if paired or existing.get("paired"):
+        core_fields["paired"] = True
     unchanged_core = all(existing.get(k) == v for k, v in core_fields.items())
     last_checked = existing.get("last_checked_at") if (unchanged_core and existing.get("last_checked_at")) else time.time()
-    state = {**core_fields, "last_checked_at": last_checked}
+    state = {**existing, **core_fields, "last_checked_at": last_checked}
     planner.write_text(
         state_path,
         json.dumps(state, indent=2, ensure_ascii=False) + "\n",
@@ -464,11 +474,29 @@ def parse_csv_choice(val: str, allowed: tuple[str, ...]) -> set[str]:
     return items
 
 
+def render(planner: SyncPlanner, agents: set[str], components: set[str]) -> None:
+    if "instructions" in components:
+        render_instructions(planner, agents)
+    if "skills" in components:
+        sync_skills(planner, agents)
+    if "hooks" in components:
+        sync_hooks(planner, agents)
+    if "mcp" in components:
+        sync_mcp(planner, agents)
+    if "workflows" in components:
+        sync_workflows(planner, agents)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Non-destructively sync agent-harness to local agent configs.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Preview planned changes without writing (default).")
     mode.add_argument("--apply", action="store_true", help="Apply changes to target directories.")
+    mode.add_argument("--check", action="store_true", help="Verify local installed contents and release identity without writing.")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--local-only", action="store_true", help="Use this environment only.")
+    scope.add_argument("--peer-home", help="Explicit absolute HOME in the other environment (for isolated tests).")
+    parser.add_argument("--paired", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--backup", action="store_true", help="Back up overwritten files before applying.")
     parser.add_argument("--diff", action="store_true", help="Print unified diffs for modified text files.")
     parser.add_argument("--agents", default="all", help=f"Comma-separated agents or 'all': {','.join(ALL_AGENTS)}")
@@ -481,36 +509,63 @@ def main() -> int:
     agents = parse_csv_choice(args.agents, ALL_AGENTS)
     components = parse_csv_choice(args.only, ALL_COMPONENTS)
     home = pathlib.Path(args.home).expanduser().resolve() if args.home else pathlib.Path.home()
+    paired = args.paired
+    full = agents == set(ALL_AGENTS) and components == set(ALL_COMPONENTS)
+    if full:
+        args.agents = args.only = "all"
+    prior = _read_json_safe(home / ".agent-harness" / "state.json")
+    # A one-off subset must not narrow a full installation or mark the entire release current.
+    record_release = full or not prior or (
+        args.agents == prior.get("agents") and args.only == prior.get("components")
+    )
+    if args.peer_home and (not full or args.check):
+        parser.error("--peer-home requires a full preview or update")
+    if full and not args.local_only and not args.check and (args.peer_home or home == pathlib.Path.home().resolve()):
+        from paired_sync import sync_peer
+        try:
+            paired = sync_peer(REPO_ROOT, home, args.peer_home, apply, args.diff)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            print(f"[sync] {home}: {exc}", file=sys.stderr)
+            return 1
 
     planner = SyncPlanner(
         home=home,
         apply=apply,
-        backup=args.backup,
+        backup=args.backup or paired,
         show_diff=args.diff,
         python_bin=args.python_bin,
     )
 
-    if "instructions" in components:
-        render_instructions(planner, agents)
-    if "skills" in components:
-        sync_skills(planner, agents)
-    if "hooks" in components:
-        sync_hooks(planner, agents)
-    if "mcp" in components:
-        sync_mcp(planner, agents)
-    if "workflows" in components:
-        sync_workflows(planner, agents)
-
-    write_harness_state(planner, args.agents, args.only)
+    render(planner, agents, components)
+    if record_release:
+        write_harness_state(planner, args.agents, args.only, paired)
+    if apply or args.check:
+        check = planner
+        if apply:
+            check = SyncPlanner(home=home, apply=False, backup=False, show_diff=False, python_bin=args.python_bin)
+            render(check, agents, components)
+            if record_release:
+                write_harness_state(check, args.agents, args.only, paired)
+        if check.changes:
+            print(f"[sync] {home}: installed content differs: {', '.join(check.changes)}", file=sys.stderr)
+            return 1
+        state = _read_json_safe(home / ".agent-harness" / "state.json")
+        identity = f"v{state['synced_version']} ({state['synced_sha']})" if record_release else "selected components only"
+        print(f"[verified] {home} {identity}")
+        if args.check:
+            return 0
 
     mode_label = "APPLY" if apply else "DRY-RUN"
     print(f"=== agent-harness sync ({mode_label}) | home={home} ===")
     for line in planner.actions:
         print(line)
-    if apply and args.backup and planner.backup_root.exists():
+    if apply and planner.backup and planner.backup_root.exists():
         print(f"\nBackup saved to: {planner.backup_root}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"[sync] Local verification or update failed: {exc}. Check both installs and rerun the update.")

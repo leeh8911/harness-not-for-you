@@ -61,6 +61,7 @@ class TestMetrics(unittest.TestCase):
         agent = record["agents"][0]
         self.assertIsNone(agent["requestedEffort"])
         self.assertIsNone(agent["requestedModel"])
+        self.assertIsNone(agent["attempts"])
         self.assertNotIn("failedTests", agent)
         self.assertNotIn("usage", agent)
 

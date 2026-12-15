@@ -112,8 +112,14 @@ class TestLifecycle(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(skipped.returncode, 0)
-            self.assertIn("skipped auto-pull", skipped.stdout)
+            self.assertNotEqual(skipped.returncode, 0)
+            self.assertIn("skipped auto-pull", skipped.stderr)
+            notice = subprocess.run(
+                [sys.executable, "-B", str(home / ".agent-harness/hooks/auto_sync.py"),
+                 "--agent", "codex", "--force", "--home", str(home)],
+                input="{}", capture_output=True, text=True, check=True,
+            )
+            self.assertIn("skipped auto-pull", json.loads(notice.stdout)["additionalContext"])
             self.assertEqual((local_clone / "README.md").read_text(encoding="utf-8"), "local dirty edit\n")
 
     @unittest.skipIf(os.environ.get("HARNESS_PROPOSE_RUNNING") == "1", "Avoid recursive propose test inside propose.py")
