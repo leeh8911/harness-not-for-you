@@ -93,6 +93,22 @@ def verify_repo() -> list[str]:
         if "workflow(" not in txt:
             errors.append(f"workflows/{ts.name} missing workflow(...) registration")
 
+    # 4b. Opt-in MCP servers stay off by default, pinned, and free of installer/hook entry points
+    registry = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))
+    hook_registry = (REPO_ROOT / "hooks" / "manifests" / "hooks.registry.json").read_text(encoding="utf-8")
+    for name, spec in registry.get("servers", {}).items():
+        if not spec.get("opt_in"):
+            continue
+        args = [*spec.get("args", []), *(a for v in spec.get("target_args", {}).values() for a in v)]
+        if spec.get("enabled"):
+            errors.append(f"mcp/registry.json: opt-in server '{name}' must keep enabled=false")
+        if not any(re.fullmatch(re.escape(spec.get("package", "?")) + r"@\d+\.\d+\.\d+", a) for a in args):
+            errors.append(f"mcp/registry.json: opt-in server '{name}' must pin '<package>@x.y.z' in args")
+        if {"setup", "hook", "upgrade"} & set(args):
+            errors.append(f"mcp/registry.json: opt-in server '{name}' must run the MCP server only (no setup/hook/upgrade)")
+        if name in hook_registry:
+            errors.append(f"hooks/manifests/hooks.registry.json must not reference opt-in server '{name}'")
+
     # 5. Secret / PII scan across tracked files
     for f in REPO_ROOT.rglob("*"):
         if not f.is_file() or ".git" in f.parts or "__pycache__" in f.parts:
