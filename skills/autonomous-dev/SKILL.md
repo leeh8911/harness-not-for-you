@@ -36,7 +36,11 @@ Classify across 6 axes (honoring any user override):
 5. `simpleTuningOrCleanup`: `true` if the task is a straightforward parameter/constant cleanup or routine tuning without new control/state logic.
 6. `difficulty`는 명확한 단일 변경이면 `standard`, 모듈 간 계약 변경이나 여러 가설을 대조해야 하면 `complex`로 분류한다. 하나의 난제를 깊이 검토할 때는 `hard`, 여러 가설이나 계약을 독립적으로 나눠 검증할 수 있는 최고난도 작업은 `exceptional`, 명확한 성공 조건을 두고 장시간 실험과 재검증을 반복해야 하면 `long-horizon`을 선택한다. 단순 대기나 불명확한 목표는 장기 실험에 해당하지 않는다.
 
-Mode A에서는 `target.model`에 `gpt-6.3-astra`, `target.options.reasoningEffort`에 강도를 넣는다. Mode B에서는 `difficulty`, `riskLevel`, `astraEffort`를 입력으로 지정할 수 있다. Astra 강도는 명시한 값, 장기 실험(`persistent`), 최고난도 판단(`ultra`), 단일 난제 또는 고위험(`max`), 복잡한 작업(`xhigh`), 일반 작업(`high`) 순으로 결정한다. 강도 지정은 다른 모델이나 단계의 배정을 바꾸지 않는다.
+Mode A에서 Astra를 직접 위임할 때 `target.model`은 `gpt-6.3-astra`, `target.options.reasoningEffort`는 조회·일반 구현·테스트·작은 후속이면 `medium`, 복잡한 구현·분석·설계는 `high`로 지정한다. 로봇 프로젝트도 조회는 `medium`, 동작 구현은 `high`다. TF·시각·좌표 계약이 얽힌 진단이나 설계 조건이 충돌할 때만 `xhigh`를 검토한다. 이전 강도가 높아도 재시도나 후속에 물려주지 않는다.
+
+Mode B에서는 `difficulty`와 `riskLevel`에 따라 자동으로 최대 `high`까지 쓴다. Astra 설계는 `high`로 시작한다. `astraEffort`로 요청한 높은 강도는 최초 Astra 설계에 한정한다. 설계자가 다른 계열이거나 `persistent`이면 Astra 구현에 적용한다. 설계 보완과 결함 수정은 자동으로 올리지 않는다. 주행에 영향을 주면 다른 계열이 검증하고 실기기 주행이나 배포 전에 별도 승인을 받는다.
+
+`xhigh` 이상은 해당 단계에 필요한 이유를 한 줄로 알린다. `max`·`ultra`·`persistent`는 사용자가 명시적으로 요청하거나 승인한 경우에만 쓴다. `persistent`는 완료 조건이 분명하고 오프라인에서 스스로 반복 검증할 수 있는 장기 과제에 한한다. 워크플로우에는 각각 `astraReason`, `astraApproved`, 장기 과제라면 `difficulty: "long-horizon"`과 `offlineCheck`·`completionCriteria`를 함께 지정한다.
 
 ### Before design — Establish intent
 

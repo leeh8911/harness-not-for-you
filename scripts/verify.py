@@ -7,6 +7,7 @@ import argparse
 import json
 import pathlib
 import re
+import subprocess
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -111,28 +112,21 @@ def verify_repo() -> list[str]:
 
 
 def verify_installed(home: pathlib.Path) -> list[str]:
-    errors: list[str] = []
-    expected_md = [
-        home / ".claude" / "CLAUDE.md",
-        home / ".codex" / "AGENTS.md",
-        home / ".gemini" / "GEMINI.md",
-        home / ".gemini" / "config" / "AGENTS.md",
-    ]
-    for p in expected_md:
-        if not p.exists():
-            errors.append(f"Missing installed instruction file: {p}")
-        elif "BEGIN AGENT-HARNESS MANAGED" not in p.read_text(encoding="utf-8"):
-            errors.append(f"Missing managed block in: {p}")
-
-    for sdir in (REPO_ROOT / "skills").iterdir():
-        if sdir.is_dir() and not (home / ".agents" / "skills" / sdir.name / "SKILL.md").exists():
-            errors.append(f"Missing installed shared skill: {sdir.name}")
-
-    for ts in (REPO_ROOT / "workflows").glob("*.ts"):
-        if not (home / ".t3" / "workflows" / ts.name).exists():
-            errors.append(f"Missing installed T3 workflow: {ts.name}")
-
-    return errors
+    # Include rendered model options, managed blocks and copied files, not just their paths.
+    state_path = home / ".agent-harness" / "state.json"
+    if not state_path.is_file():
+        return ["Missing installed harness state"]
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or not all(state.get(k) for k in ("agents", "components", "python_bin")):
+            return ["Incomplete installed harness state"]
+    except (OSError, ValueError):
+        return ["Cannot read installed harness state"]
+    result = subprocess.run([
+        sys.executable, "-B", str(REPO_ROOT / "scripts" / "sync.py"), "--check", "--home", str(home),
+        "--agents", state["agents"], "--only", state["components"], "--python-bin", state["python_bin"],
+    ], capture_output=True, text=True)
+    return [] if result.returncode == 0 else [result.stderr.strip() or "Installed content check failed"]
 
 
 def main() -> int:

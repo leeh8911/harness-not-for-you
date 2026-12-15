@@ -7,7 +7,7 @@
   "codexAstra": {
     "instanceId": "codex",
     "model": "gpt-6.3-astra",
-    "options": [{ "id": "reasoningEffort", "value": "high" }]
+    "options": [{ "id": "reasoningEffort", "value": "medium" }]
   },
   "claudeOpus": {
     "instanceId": "claudeAgent",

@@ -36,6 +36,25 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(git(work, "push", "-u", "origin", "main").returncode, 0)
         return bare, work
 
+    def test_bootstrap_missing_path_and_corrupt_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            state = home / ".agent-harness" / "state.json"
+            state.parent.mkdir()
+            remote, _ = self._setup_remote_and_clone(home)
+            cmd = [sys.executable, "-B", str(REPO_ROOT / "scripts/bootstrap.py"),
+                   "--home", td, "--repo-url", str(remote), "--local-only"]
+            state.write_text("{", encoding="utf-8")
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Restore a valid JSON object", result.stderr)
+            self.assertEqual(state.read_text(encoding="utf-8"), "{")
+            self.assertFalse((home / ".harness-not-for-you").exists())
+            state.write_text("{}", encoding="utf-8")
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((home / ".harness-not-for-you" / ".git").is_dir())
+
     def test_auto_sync_pulls_and_resyncs_on_version_bump(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -112,8 +131,14 @@ class TestLifecycle(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(skipped.returncode, 0)
-            self.assertIn("skipped auto-pull", skipped.stdout)
+            self.assertNotEqual(skipped.returncode, 0)
+            self.assertIn("skipped auto-pull", skipped.stderr)
+            notice = subprocess.run(
+                [sys.executable, "-B", str(home / ".agent-harness/hooks/auto_sync.py"),
+                 "--agent", "codex", "--force", "--home", str(home)],
+                input="{}", capture_output=True, text=True, check=True,
+            )
+            self.assertIn("skipped auto-pull", json.loads(notice.stdout)["additionalContext"])
             self.assertEqual((local_clone / "README.md").read_text(encoding="utf-8"), "local dirty edit\n")
 
     @unittest.skipIf(os.environ.get("HARNESS_PROPOSE_RUNNING") == "1", "Avoid recursive propose test inside propose.py")

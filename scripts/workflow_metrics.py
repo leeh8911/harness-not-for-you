@@ -34,7 +34,8 @@ def elapsed_ms(record):
     start, end = record.get("startedAt"), record.get("endedAt")
     if not start or not end:
         return None
-    delta = dt.datetime.fromisoformat(end) - dt.datetime.fromisoformat(start)
+    # Python 3.10 on Ubuntu 22.04 requires an explicit UTC offset.
+    delta = dt.datetime.fromisoformat(end.replace("Z", "+00:00")) - dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
     return round(delta.total_seconds() * 1000)
 
 
@@ -50,9 +51,8 @@ def agent_metrics(step):
         "requestedEffort": allowed(effort, EFFORTS),
         "state": allowed(step.get("status"), STATES),
         "elapsedMs": elapsed_ms(step),
+        "attempts": step.get("attempts") if type(step.get("attempts")) is int else None,
     }
-    if type(step.get("attempts")) is int:
-        row["attempts"] = step["attempts"]
     result = step.get("result")
     if not isinstance(result, dict):
         return row

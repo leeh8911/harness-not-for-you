@@ -9,7 +9,7 @@ cd harness-not-for-you
 
 > **설계 철학**: *지침은 극도로 얇게(thin), 반복 절차는 소수 정예 스킬로(on-demand), 절대 어기면 안 되는 경계는 훅으로(deterministic), 멀티 모델 교차 검증과 장기 루프만 T3 워크플로우로(durable).*
 
-설계·복잡한 구현·원인 분석·교차 리뷰에 GPT-6.3 Astra를 우선 사용하고, 작업 분류와 단순 정리에는 GPT-6.2 Sol을 유지합니다. [Astra 운영 및 평가 가이드](docs/astra-6.3.md)에서 작업별 권장 강도, `ultra`와 `persistent`의 선택 기준, T3 입력 예시와 실행 기록 분석 방법을 확인할 수 있습니다.
+T3에서 GPT-6.3 Astra를 직접 위임할 때 일반 작업은 `medium`, 복잡한 구현·분석과 설계는 `high`로 시작합니다. 일반 진단과 대량 로그는 Neon이, 일반 구현은 Sonnet이 맡습니다. [Astra 운영 및 평가 가이드](docs/astra-6.3.md)에서 로봇 작업과 높은 강도의 선택 기준, 승인 절차, 실행 기록 분석 방법을 확인할 수 있습니다.
 
 ---
 
@@ -84,8 +84,8 @@ python3 scripts/propose.py --topic "add-guard" --title "Add new safety rule"
 
 ### 3) `VERSION` 상승 시 사용 과정에서 자동 동기화
 - 설치 시 `SessionStart`(Claude·Antigravity·Gemini) / `UserPromptSubmit`(Codex) 훅에 `hooks/core/auto_sync.py`가 자동 등록됩니다.
-- `~/.agent-harness/state.json` 기준으로 기본 5분 TTL 쓰로틀링 후 `origin/main`의 `VERSION`을 확인해, 버전이 올라갔고 로컬 저장소가 `main`에서 clean 상태면 자동으로 `git pull --ff-only` + `sync.py --apply --backup`을 수행합니다.
-- 로컬에 작업 중인 수정 사항이 있거나 오프라인이면 절대 덮어쓰지 않고 조용히 통과(fail-open)합니다. 즉시 강제 확인: `python3 hooks/core/auto_sync.py --force`.
+- 기본 5분 간격으로 `origin/main`의 `VERSION`을 확인합니다. 버전이 오르면 Windows와 로컬 WSL Ubuntu-22.04 중 어느 쪽에서 시작해도 두 설치본에 같은 커밋을 적용하고 실제 파일을 검증합니다. 두 저장소가 모두 변경 사항 없는 `main`이어야 합니다.
+- [한 번에 업데이트하는 방법](SETUP.md#한-번에-업데이트하기)에 따라 한쪽에서만 `auto_sync.py --force`를 실행하면 현재 버전도 다시 검사하고 복구합니다. 훅은 실패를 알려도 세션을 막지 않으며 직접 실행한 명령은 실패하면 0이 아닌 종료 코드를 반환합니다.
 
 ### 특정 컴포넌트 / 에이전트만 적용하기
 
