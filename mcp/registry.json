@@ -9,6 +9,23 @@
       "url": "https://mcp.context7.com/mcp",
       "notes": "Lightweight (~1k tokens) up-to-date official library documentation grounding."
     },
+    "context-mode": {
+      "enabled": false,
+      "opt_in": true,
+      "package": "context-mode",
+      "targets": ["claude", "codex", "gemini"],
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "context-mode@2.2.20", "server"],
+      "target_args": {
+        "claude": ["--agent", "claude-code"],
+        "codex": ["--agent", "codex"],
+        "gemini": ["--agent", "gemini"]
+      },
+      "windows_cmd_wrapper": true,
+      "startup_timeout_sec": 60,
+      "notes": "Opt-in only (docs/context-mode.md). MCP server only: no hooks, no `context-mode setup`, no native plugin. Enable per machine with scripts/optional_mcp.py. Needs Node >= 24.15."
+    },
     "gitlab": {
       "enabled": false,
       "targets": ["claude", "gemini", "antigravity"],

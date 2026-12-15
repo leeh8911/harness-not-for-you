@@ -10,6 +10,7 @@ This repository is the **Single Source of Truth (SSOT)** for the user's personal
 - Preview sync plan (no writes): `python scripts/sync.py --dry-run`
 - Apply sync with backup: `python scripts/sync.py --apply --backup`
 - Propose harness edit as Branch + VERSION bump + PR/MR: `python scripts/propose.py --topic "<slug>" --title "<title>"`
+- Opt-in MCP (default off, e.g. context-mode; preview → `--apply` → verify): `python scripts/optional_mcp.py enable context-mode` (see `docs/context-mode.md`)
 - Reconcile the installed release from either side: `python ~/.agent-harness/hooks/auto_sync.py --force`. For isolated Windows/WSL integration tests use `python -B tests/paired_update.py`.
 
 *(On Windows, if `python` points to the Microsoft Store stub, use `py -3` or a real Python 3.11+ binary; on WSL/Linux, use `python3`.)*
@@ -38,6 +39,6 @@ Read `SETUP.md` and follow its exact sequence:
 - `instructions/base.md` + `instructions/overlays/*.md` -> rendered into managed blocks in each agent's global instruction file.
 - `skills/<name>/SKILL.md` -> shared across agents; do not duplicate skill prose inside `workflows/*.ts`.
 - `hooks/core/*.py` + `hooks/manifests/hooks.registry.json` -> deterministic static guards; adapters normalize per-agent JSON schemas.
-- `mcp/registry.json` -> single MCP definitions; secrets MUST remain `${ENV_VAR}` placeholders.
+- `mcp/registry.json` -> single MCP definitions; secrets MUST remain `${ENV_VAR}` placeholders. `opt_in: true` servers stay `enabled: false`, are pinned, and are switched on per machine only through `scripts/optional_mcp.py`.
 - `plugins/manifest.json` -> declarative native plugin inventory (do not force cross-runtime plugin conversion).
 - `workflows/models.json` + `workflows/*.ts` -> T3 Code single-file workflows (no relative TS imports; `sync.py` injects the `@models` block from `models.json`).

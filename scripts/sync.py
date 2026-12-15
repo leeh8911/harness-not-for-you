@@ -326,10 +326,37 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
         )
 
 
-def _format_mcp_json_entry(spec: dict[str, Any]) -> dict[str, Any]:
+OPT_IN_STATE_KEY = "optional_mcp"
+
+
+def opted_in_mcp(home: pathlib.Path) -> set[str]:
+    """Machine-local opt-in names for registry servers marked opt_in (stored in the harness state file)."""
+    names = _read_json_safe(home / ".agent-harness" / "state.json").get(OPT_IN_STATE_KEY)
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+
+
+def _launch(spec: dict[str, Any], agent: str | None) -> tuple[str, list[str]]:
+    command = spec["command"]
+    args = [*spec.get("args", []), *spec.get("target_args", {}).get(agent, [])]
+    if spec.get("windows_cmd_wrapper") and sys.platform == "win32":
+        # .cmd shims such as npx cannot be spawned directly by stdio MCP clients on native Windows.
+        return "cmd", ["/c", command, *args]
+    return command, args
+
+
+def _is_managed_entry(spec: dict[str, Any], entry: Any) -> bool:
+    prefix = f'{spec.get("package", "")}@'
+    args = entry.get("args") if isinstance(entry, dict) else None
+    return bool(spec.get("package")) and isinstance(args, list) and any(
+        isinstance(a, str) and a.startswith(prefix) for a in args
+    )
+
+
+def _format_mcp_json_entry(spec: dict[str, Any], agent: str | None = None) -> dict[str, Any]:
     if spec.get("transport") == "http":
         return {"url": spec["url"]}
-    entry: dict[str, Any] = {"command": spec["command"], "args": spec.get("args", [])}
+    command, args = _launch(spec, agent)
+    entry: dict[str, Any] = {"command": command, "args": args}
     if spec.get("env"):
         entry["env"] = spec["env"]
     return entry
@@ -342,9 +369,11 @@ def _format_codex_toml_mcp(servers: dict[str, dict[str, Any]]) -> str:
         if spec.get("transport") == "http":
             lines.append(f'url = "{spec["url"]}"')
         else:
-            lines.append(f'command = "{spec["command"]}"')
-            args_lit = ", ".join(json.dumps(a) for a in spec.get("args", []))
-            lines.append(f"args = [{args_lit}]")
+            command, args = _launch(spec, "codex")
+            lines.append(f"command = {json.dumps(command)}")
+            lines.append(f"args = [{', '.join(json.dumps(a) for a in args)}]")
+            if spec.get("startup_timeout_sec"):
+                lines.append(f"startup_timeout_sec = {int(spec['startup_timeout_sec'])}")
             if spec.get("env"):
                 lines.append(f"[mcp_servers.{name}.env]")
                 for k, v in spec["env"].items():
@@ -354,15 +383,47 @@ def _format_codex_toml_mcp(servers: dict[str, dict[str, Any]]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
+def _has_codex_table(text: str, name: str) -> bool:
+    return re.search(rf"^\s*\[mcp_servers\.{re.escape(name)}(\]|\.)", text, re.MULTILINE) is not None
+
+
+def remove_optional_mcp(planner: SyncPlanner, agents: set[str], names: set[str]) -> None:
+    """Remove harness-managed JSON entries of opt-in servers; the user's own entries stay.
+
+    Codex needs no removal: its managed TOML block is re-rendered by sync_mcp without the server.
+    """
+    reg = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))
+    specs = {n: sp for n, sp in reg.get("servers", {}).items() if sp.get("opt_in") and n in names}
+    json_targets = [
+        ("claude", planner.home / ".claude.json"),
+        ("gemini", planner.home / ".gemini" / "settings.json"),
+    ]
+    for agent_name, tpath in json_targets:
+        if agent_name not in agents or not tpath.exists():
+            continue
+        data = _read_json_safe(tpath)
+        mcp_obj = data.get("mcpServers")
+        if not isinstance(mcp_obj, dict):
+            continue
+        gone = [n for n, sp in specs.items() if agent_name in sp.get("targets", []) and _is_managed_entry(sp, mcp_obj.get(n))]
+        if not gone:
+            continue
+        for n in gone:
+            del mcp_obj[n]
+        planner.write_text(tpath, json.dumps(data, indent=2, ensure_ascii=False) + "\n", f"mcp-remove:{agent_name}")
+
+
+def sync_mcp(planner: SyncPlanner, agents: set[str], opted: set[str] | None = None) -> None:
     reg = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))
     servers = reg.get("servers", {})
+
+    opted = opted_in_mcp(planner.home) if opted is None else opted
 
     def enabled_for(agent_name: str) -> dict[str, dict[str, Any]]:
         return {
             name: spec
             for name, spec in servers.items()
-            if spec.get("enabled") and agent_name in spec.get("targets", [])
+            if (spec.get("enabled") or (spec.get("opt_in") and name in opted)) and agent_name in spec.get("targets", [])
         }
 
     # JSON targets: Claude (~/.claude.json mcpServers), Gemini (~/.gemini/settings.json), Antigravity (~/.gemini/config/mcp_config.json)
@@ -382,7 +443,11 @@ def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
         if not isinstance(mcp_obj, dict):
             mcp_obj = {}
         for name, spec in selected.items():
-            mcp_obj[name] = _format_mcp_json_entry(spec)
+            current = mcp_obj.get(name)
+            if spec.get("opt_in") and current is not None and not _is_managed_entry(spec, current):
+                planner.actions.append(f"[skip] mcp:{agent_name}: existing '{name}' entry is not harness-managed; left unchanged")
+                continue
+            mcp_obj[name] = _format_mcp_json_entry(spec, agent_name)
         data["mcpServers"] = mcp_obj
         planner.write_text(
             tpath,
@@ -396,8 +461,12 @@ def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
         if selected:
             tpath = planner.home / ".codex" / "config.toml"
             existing = tpath.read_text(encoding="utf-8") if tpath.exists() else ""
-            block = _format_codex_toml_mcp(selected)
             pat = re.compile(re.escape(BEGIN_TOML) + r"[\s\S]*?" + re.escape(END_TOML) + r"\n?", re.MULTILINE)
+            outside = pat.sub("", existing)
+            for name in [n for n, sp in selected.items() if sp.get("opt_in") and _has_codex_table(outside, n)]:
+                planner.actions.append(f"[skip] mcp:codex: existing '{name}' table outside the managed block; left unchanged")
+                del selected[name]
+            block = _format_codex_toml_mcp(selected)
             if pat.search(existing):
                 updated = pat.sub(lambda _: block, existing, count=1)
             else:

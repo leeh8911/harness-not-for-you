@@ -1,0 +1,81 @@
+# context-mode 선택 도입 (기본 비활성)
+
+[mksglu/context-mode](https://github.com/mksglu/context-mode)는 대용량 도구 출력을 로컬 SQLite 색인에 두고 에이전트에는 필요한 부분만 돌려주는 MCP 서버입니다. 이 하네스는 **MCP 서버 등록만** 선택 기능으로 제공합니다. 기본 동기화(`sync.py`)는 이 서버를 등록하지 않습니다.
+
+## 범위와 원칙
+
+- 대상은 Claude Code, Codex, Gemini CLI입니다. Antigravity는 업스트림이 지원하지 않아 제외했습니다.
+- 훅은 설치하지 않습니다. 업스트림의 `context-mode setup`과 네이티브 플러그인은 훅과 지침 파일까지 건드리므로 쓰지 않습니다. RTK 훅과 충돌하지 않습니다.
+- 버전은 `mcp/registry.json`에서 `context-mode@2.2.20`으로 고정했습니다. 올릴 때는 PR로 바꿉니다.
+- 켜짐 여부는 머신별로 `~/.agent-harness/state.json`의 `optional_mcp`에 기록합니다. 자동 동기화가 이 값을 유지하고, 저장소에는 `enabled: false`로 남습니다.
+- 사용자가 직접 만든 `context-mode` 항목은 덮어쓰거나 지우지 않습니다. 충돌하면 `[skip]`으로 알립니다.
+- 에이전트별 명령은 `context-mode server --agent <claude-code|codex|gemini>`입니다. Windows에서는 `cmd /c npx ...`로 감쌉니다. `.cmd` 파일을 직접 실행하지 못하기 때문입니다. Codex에는 첫 실행의 npx 다운로드를 고려해 `startup_timeout_sec = 60`을 넣습니다.
+
+## 사용 순서
+
+사전 조건은 Node 24.15 이상, 설치된 하네스(`state.json`)입니다. 아래 명령은 모두 저장소 루트에서 실행합니다. Windows에서는 `state.json`의 `python_bin`을 사용합니다.
+
+```bash
+python3 scripts/optional_mcp.py enable context-mode            # 1. 미리보기 (쓰지 않음)
+python3 scripts/optional_mcp.py enable context-mode --apply    # 2. 적용 (변경 파일 백업)
+python3 scripts/optional_mcp.py verify context-mode            # 3. 등록, 훅 부재, 실제 MCP 호출 확인
+python3 scripts/optional_mcp.py disable context-mode --apply   # 되돌리기 (하네스가 쓴 항목만 제거)
+python3 scripts/optional_mcp.py status
+```
+
+- `--agents claude,codex`처럼 대상을 줄일 수 있습니다. `--home <임시 경로>`로 격리 환경에서 먼저 시험할 수 있습니다.
+- `verify`는 임시 HOME에서 서버를 실제로 띄워 `initialize`, `tools/list`를 호출합니다. 실제 `~/.context-mode`에는 쓰지 않습니다. `--no-handshake`로 건너뛸 수 있습니다.
+- 적용 후에는 새 세션에서 도구가 보이는지 확인합니다. 세션이 시작될 때 설정을 읽기 때문입니다.
+- Windows와 WSL은 각자 켜야 합니다. WSL에서는 에이전트가 쓰는 PATH의 `node`가 24.15 이상이어야 합니다. 로그인 셸의 24.14에서는 `EBADENGINE` 경고와 함께 기동했고, 비로그인 셸의 Node 12에서는 실패했습니다.
+
+## 쓰는 방법
+
+훅이 없으므로 에이전트가 자동으로 `Read`나 `Bash` 출력을 가로채지 않습니다. 대용량 로그나 JSON을 다룰 때 `ctx_execute`(코드를 돌려 결과만 받기), `ctx_index`+`ctx_search`(색인 후 검색)를 쓰도록 요청에 적습니다.
+
+- 정확한 개수, 필터, 집계는 `ctx_execute`로 합니다. 검색은 순위 기반이라 전수 조회에 맞지 않습니다.
+- 어디를 봐야 할지 모르는 탐색에는 `ctx_index`+`ctx_search`가 맞습니다.
+- `ctx_execute`는 사용자 권한으로 코드를 실행합니다. 에이전트의 권한 확인을 끄지 않습니다. Codex에는 자동 승인(`default_tools_approval_mode`)을 넣지 않았습니다.
+- 장기 결정과 금지사항은 계속 `decision-memory`(`.agent/decisions.md`)에 둡니다. context-mode의 세션 색인은 프로젝트별 `context.db`이며 결정 장부를 대체하지 않습니다.
+- 지우려면 에이전트에서 `ctx_purge`를 쓰거나 `~/.context-mode`를 확인 후 정리합니다.
+
+## 비교 실험 (2026-12-15, 격리 환경, 실제 로봇 로그)
+
+대상은 WSL에 있는 실제 ROS 2 로그 3개의 읽기 전용 사본입니다. 요청에 적힌 `poc-personal-mobility` 경로는 이 머신에 없어서 `~/.ros/log`의 로그를 썼습니다. 로그 원문과 줄 내용은 저장소와 외부에 기록하지 않았고, 아래는 집계 수치뿐입니다.
+
+| 파일 | 크기 | 줄 수 |
+|---|---:|---:|
+| planner_control | 2,576,614 B | 9,957 |
+| bridge | 4,674,641 B | 6,874 |
+| native_exec | 80,156 B | 335 |
+
+질문 4개(T1~T4)는 레벨별 줄 수와 최다 WARN 로거, 상태값 상위 3개, ERROR 문구 종류 수, 로그 시간 길이입니다. 정답은 별도 Python 코드로 계산했습니다. 이 실험에는 LLM이 없습니다. 코드와 명령은 제가 작성했으므로 **도구 경로의 정확도와 출력량**을 측정한 것이고, 모델의 질문 해결 능력은 측정하지 않았습니다.
+
+**측정값** (호출당 5회, 시간은 중앙값, 토큰은 바이트÷4 추정)
+
+| 방식 | 출력 합계 (T1~T4) | 토큰 추정 | 시간 합계 | 정답 |
+|---|---:|---:|---:|---|
+| 원문 `cat` (두 파일) | 7,251,255 B | 약 1,812,814 | 해당 없음 | 200K 창 초과로 불가 |
+| 셸 `grep/awk` | 171 B | 약 43 | 932 ms | 4/4 |
+| `rtk log` (파일당 1회) | 3,232 B | 약 808 | 약 170 ms | 계수 오류, 2문항 답 불가 |
+| context-mode `ctx_execute` | 305 B | 약 77 | 526 ms | 4/4 |
+
+- RTK 0.21.1의 `log` 요약은 planner_control을 ERROR 9,932건, WARN 25건, INFO 0건으로 보고했습니다. 실제는 ERROR 0, WARN 4,405, INFO 5,552입니다. bridge의 ERROR도 6,378건으로 보고했고 실제는 6,350입니다. 상태값 분포와 시간 길이는 출력에서 구할 수 없습니다.
+- 알고 있는 `grep/awk`는 이미 작아서 context-mode가 출력량을 더 줄이지 않았습니다. context-mode의 이점은 표준 CLI로 풀기 어려운 분석을 코드로 처리하고, 실수로 대용량을 통째로 읽는 일을 피하는 쪽입니다.
+- 서버 시작은 1,582 ms(1회), `tools/list` 스키마는 7,496 B(약 1,874 토큰 추정)입니다. 도구 9개가 등록되는 세션마다 드는 고정 비용입니다. 이 비용은 세션에서 7.5 KB 이상의 출력을 한 번 이상 피할 때부터 상쇄됩니다.
+
+**검색형 질문** (T5: native_exec의 WARN 7줄, T6: planner_control의 `execution_rollout` WARN 11줄)
+
+| 방식 | T5 출력 / 재현율 | T6 출력 / 재현율 |
+|---|---|---|
+| 셸 `grep` | 2,087 B / 100% | 6,531 B / 100% |
+| `rtk log` | 1,737 B / 71% | 1,858 B / 27% |
+| `ctx_index`+`ctx_search` (질의 3개, 2개) | 4,925 B / 71% | 6,647 B / 45% |
+
+색인 시간은 80 KB에 29 ms, 2.5 MB에 416 ms, 검색은 호출당 18 ms와 79 ms(중앙값)였습니다. 질의로 찾으면 일부 줄이 빠집니다. 전수 조회에는 `ctx_execute`나 `grep`을 쓰고, 검색은 후보를 좁히는 용도로 씁니다.
+
+## 한계
+
+- 훅 기반 자동 우회(업스트림이 내세우는 99% 절감의 근거)는 정책상 켜지 않아 측정하지 않았습니다. 업스트림 수치(README 벤치)는 검증하지 않은 인용입니다.
+- 로그 1세트, Windows 1대, 모델 없음입니다. 모델이 도구를 얼마나 잘 고르는지, 실제 세션 토큰은 측정하지 않았습니다.
+- 정확도는 이 4문항과 2개 검색에 한정됩니다. RTK는 설치된 0.21.1로만 확인했고 SETUP.md가 권장하는 1.2.0 이상에서는 다를 수 있습니다.
+- Claude, Codex, Gemini 모두 임시 HOME에서 `mcp list`로 항목을 읽는 것을 확인했습니다. Gemini는 `Connected`였고 Claude는 작업 폴더 신뢰 전이라 `Not checked`였으며 Codex는 `enabled`였습니다. 실제 대화 세션에서의 도구 호출은 하지 않았습니다.
