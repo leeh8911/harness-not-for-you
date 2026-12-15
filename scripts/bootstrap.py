@@ -49,7 +49,16 @@ def main() -> int:
         registered = home / ".agent-harness" / "state.json"
         default = home / ".harness-not-for-you"
         if not args.install_dir and registered.is_file():
-            default = pathlib.Path(json.loads(registered.read_text(encoding="utf-8"))["repo_dir"])
+            try:
+                state = json.loads(registered.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                state = None
+            if not isinstance(state, dict):
+                print(f"Cannot read {registered}. Restore a valid JSON object before updating.", file=sys.stderr)
+                return 1
+            path = state.get("repo_dir")
+            if isinstance(path, str) and path.strip():
+                default = pathlib.Path(path)
         repo_dir = pathlib.Path(args.install_dir).expanduser().resolve() if args.install_dir else default
         if not repo_dir.exists():
             print(f"[bootstrap] Cloning {args.repo_url} -> {repo_dir}")
