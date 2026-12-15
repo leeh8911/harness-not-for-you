@@ -55,7 +55,7 @@ def run_change(args: argparse.Namespace, enabled: bool) -> int:
     planner = make_planner(home, args.apply, args.python_bin)
     entry = sync.opt_in_entry(planner, args.name)
     entry["agents"] = sorted(set(entry["agents"]) | agents if enabled else set(entry["agents"]) - agents)
-    sync.sync_mcp(planner, agents)
+    sync.sync_mcp(planner, agents, opt_in_only=True)
     print(f"=== optional-mcp {'enable' if enabled else 'disable'} {args.name} {','.join(sorted(agents))} ({'APPLY' if args.apply else 'DRY-RUN'}) | home={home} ===")
     for line in planner.actions:
         print(line)
@@ -269,8 +269,8 @@ def main() -> int:
         if args.cmd == "verify":
             return run_verify(args)
         return run_status(args)
-    except ValueError as exc:
-        print(f"[optional-mcp] {exc}", file=sys.stderr)
+    except (ValueError, OSError) as exc:
+        print(f"[optional-mcp] {exc} (변경은 되돌렸습니다)", file=sys.stderr)
         return 1
 
 

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -380,15 +381,16 @@ class TestReportedLosses(unittest.TestCase):
             self.assertNotEqual(run(SYNC, "--apply", "--local-only", "--home", td).returncode, 0)
             self.assertEqual(before, tree_bytes(home))
 
-    def test_user_table_inside_the_shared_block_blocks_the_update(self):
+    def test_user_table_inside_the_shared_block_survives_opt_in_and_blocks_a_base_rewrite(self):
         with tempfile.TemporaryDirectory() as td:
             home = seeded_home(td)
             path = home / ".codex" / "config.toml"
             path.write_text(path.read_text(encoding="utf-8").replace("# END AGENT-HARNESS MANAGED MCP", '[mcp_servers.mine]\ncommand = "keep"\n# END AGENT-HARNESS MANAGED MCP'), encoding="utf-8")
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            self.assertEqual(parsed(home)["mcp_servers"]["mine"], {"command": "keep"})
             before = tree_bytes(home)
-            proc = run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply")
+            proc = run(SYNC, "--apply", "--local-only", "--home", td)  # would rewrite the shared block and drop 'mine'
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("alter other settings", proc.stderr)
             self.assertEqual(before, tree_bytes(home))
 
     def test_enable_then_disable_restores_the_original_file(self):
@@ -469,6 +471,190 @@ class TestVerifyUsesInstalledConfig(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("필수 도구 누락", out)
             hs.assert_called_once()
+
+
+def stamps(home):
+    return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in home.rglob("*") if p.is_file() and ".agent-harness-backups" not in p.parts}
+
+
+def cli(*argv):
+    """Run optional_mcp.main in-process (so writes can be failed on purpose); returns (exit code, stderr)."""
+    err = io.StringIO()
+    with mock.patch.object(sys, "argv", ["optional_mcp.py", *argv]), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+        return optional_mcp.main(), err.getvalue()
+
+
+@contextlib.contextmanager
+def failing_write(filename):
+    real = pathlib.Path.write_text
+
+    def fake(self, *args, **kwargs):
+        if self.name == filename:
+            raise PermissionError(f"injected write failure: {filename}")
+        return real(self, *args, **kwargs)
+
+    with mock.patch.object(pathlib.Path, "write_text", fake):
+        yield
+
+
+class TestScopedWrites(unittest.TestCase):
+    def test_array_or_null_mcp_servers_is_never_replaced(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply")
+            (home / ".claude.json").write_text(json.dumps({"mcpServers": ["keep", "me"]}))
+            before = stamps(home)
+            self.assertEqual(run(OPT, "disable", NAME, "--home", td, "--apply").returncode, 0)  # claude was never opted in
+            self.assertEqual(json.loads((home / ".claude.json").read_text()), {"mcpServers": ["keep", "me"]})
+            self.assertEqual(before[home / ".claude.json"], stamps(home)[home / ".claude.json"])
+        for bad in (None, ["a"], "text", 3):
+            with self.subTest(bad), tempfile.TemporaryDirectory() as td:
+                home = seeded_home(td)
+                (home / ".claude.json").write_text(json.dumps({"mcpServers": bad}))
+                before = stamps(home)
+                proc = run(OPT, "enable", NAME, "--agents", "claude", "--home", td, "--apply")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(before, stamps(home))
+        with tempfile.TemporaryDirectory() as td:  # a missing key is created, unlike a non-object
+            home = seeded_home(td)
+            (home / ".claude.json").write_text(json.dumps({"userID": "keep-me"}))
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "claude", "--home", td, "--apply").returncode, 0)
+            self.assertEqual(json.loads((home / ".claude.json").read_text())["userID"], "keep-me")
+            self.assertIsNotNone(claude_entry(home))
+
+    def test_default_sync_also_refuses_to_replace_a_non_object(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            (home / ".claude.json").write_text(json.dumps({"mcpServers": None}))
+            before = stamps(home)
+            self.assertNotEqual(run(SYNC, "--apply", "--local-only", "--home", td).returncode, 0)
+            self.assertEqual(before, stamps(home))
+
+    def test_opt_in_commands_never_rewrite_base_servers(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            cfg = json.loads((home / ".claude.json").read_text())
+            cfg["mcpServers"]["context7"] = {"command": "my-context7", "args": ["--x"]}
+            (home / ".claude.json").write_text(json.dumps(cfg))
+            gem = json.loads((home / ".gemini" / "settings.json").read_text())
+            gem["mcpServers"]["context7"] = {"httpUrl": "https://example.invalid/mcp"}
+            gem["ui"] = {"theme": "mine"}
+            (home / ".gemini" / "settings.json").write_text(json.dumps(gem))
+            toml = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            (home / ".codex" / "config.toml").write_text(toml.replace('url = "https://mcp.context7.com/mcp"', 'url = "https://mcp.context7.com/mcp"\nenabled = false'), encoding="utf-8")
+            before = stamps(home)
+            self.assertEqual(run(OPT, "disable", NAME, "--home", td, "--apply").returncode, 0)  # never enabled
+            self.assertEqual(before, stamps(home))  # bytes and mtimes: nothing was written at all
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            after = stamps(home)
+            for path in (home / ".claude.json", home / ".gemini" / "settings.json"):
+                self.assertEqual(before[path], after[path])
+            self.assertTrue(after[home / ".codex" / "config.toml"][0].startswith(before[home / ".codex" / "config.toml"][0]))
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            self.assertEqual(after, stamps(home))  # enabling again changes nothing and writes nothing
+            run(OPT, "disable", NAME, "--home", td, "--apply")
+            restored = stamps(home)
+            for path in (home / ".claude.json", home / ".gemini" / "settings.json", home / ".codex" / "config.toml"):
+                self.assertEqual(before[path][0], restored[path][0])
+            self.assertEqual(json.loads((home / ".claude.json").read_text())["mcpServers"]["context7"]["command"], "my-context7")
+
+    @needs_parser
+    def test_codex_new_file_and_file_without_mcp_servers(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            path = home / ".codex" / "config.toml"
+            path.unlink()
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            self.assertEqual(list(parsed(home)["mcp_servers"]), [NAME])
+            self.assertEqual(run(OPT, "verify", NAME, "--agents", "codex", "--home", td, "--no-handshake").returncode, 0)
+            run(OPT, "disable", NAME, "--agents", "codex", "--home", td, "--apply")
+            self.assertEqual(parsed(home), {})
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            path = home / ".codex" / "config.toml"
+            path.write_text("[tui]\ntheme = 'dark'\n", encoding="utf-8")
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            self.assertEqual(parsed(home)["tui"], {"theme": "dark"})
+            self.assertEqual(list(parsed(home)["mcp_servers"]), [NAME])
+            run(OPT, "disable", NAME, "--agents", "codex", "--home", td, "--apply")
+            self.assertEqual(path.read_text(encoding="utf-8"), "[tui]\ntheme = 'dark'\n")
+
+
+class TestLineEndings(unittest.TestCase):
+    @needs_parser
+    def test_crlf_codex_file_keeps_its_line_endings(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            path = home / ".codex" / "config.toml"
+            crlf = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            path.write_bytes(crlf)
+            self.assertEqual(run(SYNC, "--check", "--home", td).returncode, 0)  # CRLF alone is not a difference
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            enabled = path.read_bytes()
+            self.assertTrue(enabled.startswith(crlf))
+            self.assertNotIn(b"\n", enabled.replace(b"\r\n", b""))
+            self.assertEqual(run(OPT, "verify", NAME, "--agents", "codex", "--home", td, "--no-handshake").returncode, 0)
+            run(OPT, "disable", NAME, "--agents", "codex", "--home", td, "--apply")
+            self.assertEqual(path.read_bytes(), crlf)
+
+
+@needs_parser
+class TestWriteFailures(unittest.TestCase):
+    TARGETS = (".claude.json", "settings.json", "config.toml", "state.json")  # first, middle, last file, state
+
+    def assert_recovers(self, home, td, *argv):
+        self.assertEqual(run(SYNC, "--apply", "--local-only", "--home", td).returncode, 0)
+        self.assertEqual(run(SYNC, "--check", "--home", td).returncode, 0)
+
+    def test_failed_enable_leaves_everything_as_before_and_retry_works(self):
+        for target in self.TARGETS:
+            with self.subTest(target), tempfile.TemporaryDirectory() as td:
+                home = seeded_home(td)
+                before = stamps(home)
+                with failing_write(target):
+                    code, err = cli("enable", NAME, "--home", td, "--apply")
+                self.assertEqual(code, 1, err)
+                self.assertIn("injected write failure", err)
+                self.assertEqual({p: v[0] for p, v in before.items()}, {p: v[0] for p, v in stamps(home).items()})
+                self.assertEqual(cli("enable", NAME, "--home", td, "--apply")[0], 0)
+                self.assertEqual(run(OPT, "verify", NAME, "--home", td, "--no-handshake").returncode, 0)
+                self.assert_recovers(home, td)
+                self.assertEqual(run(OPT, "verify", NAME, "--home", td, "--no-handshake").returncode, 0)
+
+    def test_failed_disable_keeps_ownership_and_retry_removes_everything(self):
+        for target in self.TARGETS:
+            with self.subTest(target), tempfile.TemporaryDirectory() as td:
+                home = seeded_home(td)
+                self.assertEqual(run(OPT, "enable", NAME, "--home", td, "--apply").returncode, 0)
+                before = stamps(home)
+                with failing_write(target):
+                    code, err = cli("disable", NAME, "--home", td, "--apply")
+                self.assertEqual(code, 1, err)
+                self.assertEqual({p: v[0] for p, v in before.items()}, {p: v[0] for p, v in stamps(home).items()})
+                self.assertEqual(run(OPT, "verify", NAME, "--home", td, "--no-handshake").returncode, 0)  # still owned
+                self.assertEqual(cli("disable", NAME, "--home", td, "--apply")[0], 0)
+                self.assertIsNone(claude_entry(home))
+                self.assertIsNone(gemini_entry(home))
+                self.assertNotIn(NAME, codex_text(home))
+                self.assertEqual(opt_state(home), {})
+                self.assert_recovers(home, td)
+
+    def test_read_only_claude_file_does_not_lose_ownership(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            run(OPT, "enable", NAME, "--home", td, "--apply")
+            target = home / ".claude.json"
+            before = {p: v[0] for p, v in stamps(home).items()}
+            os.chmod(target, stat.S_IREAD)
+            try:
+                proc = run(OPT, "disable", NAME, "--home", td, "--apply")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(before, {p: v[0] for p, v in stamps(home).items()})
+            finally:
+                os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+            self.assertEqual(run(OPT, "disable", NAME, "--home", td, "--apply").returncode, 0)
+            self.assertIsNone(claude_entry(home))
+            self.assertEqual(opt_state(home), {})
 
 
 FAKE_SERVER = textwrap.dedent('''

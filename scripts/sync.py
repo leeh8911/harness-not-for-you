@@ -55,6 +55,7 @@ class SyncPlanner:
         self.actions: list[str] = []
         self.changes: list[str] = []
         self.opt_in: dict[str, dict[str, Any]] | None = None
+        self.releasing = False  # an ownership record is being dropped: write it after the files
 
     def _backup_file(self, path: pathlib.Path) -> None:
         if not self.backup or not path.exists():
@@ -71,8 +72,12 @@ class SyncPlanner:
             if not dest.exists():
                 shutil.copy2(path, dest)
 
-    def write_text(self, target: pathlib.Path, new_text: str, label: str) -> None:
-        old_text = target.read_text(encoding="utf-8") if target.exists() else None
+    def write_text(self, target: pathlib.Path, new_text: str, label: str, raw: bool = False) -> None:
+        """raw=True compares and writes the exact bytes, so a CRLF file the user edited keeps its line endings."""
+        old_text = None
+        if target.exists():
+            with target.open(encoding="utf-8", newline="" if raw else None) as fh:
+                old_text = fh.read()
         if old_text == new_text or (
             target.suffix == ".json" and old_text and old_text.strip()
             and json.loads(old_text) == json.loads(new_text)
@@ -528,11 +533,14 @@ def _plan_json_opt_in(planner: SyncPlanner, agent: str, mcp_obj: dict[str, Any],
         elif owned:
             del mcp_obj[name]
             managed.pop(agent)
+            planner.releasing = True
         elif current is not None and agent in managed:
             managed.pop(agent)
+            planner.releasing = True
             planner.actions.append(f"[keep] mcp:{agent}: '{name}' was edited after setup; left unchanged")
-        elif current is None:
-            managed.pop(agent, None)
+        elif current is None and agent in managed:
+            managed.pop(agent)
+            planner.releasing = True
 
 
 def _plan_codex_opt_in(planner: SyncPlanner, text: str, tpath: pathlib.Path, specs: dict[str, dict[str, Any]]) -> tuple[str, dict[str, Any], bool]:
@@ -564,9 +572,12 @@ def _plan_codex_opt_in(planner: SyncPlanner, text: str, tpath: pathlib.Path, spe
         elif owned:
             text = pat.sub("", text, count=1)
             managed.pop("codex")
+            planner.releasing = True
             changes[name] = None
         else:
-            managed.pop("codex", None)
+            if "codex" in managed:
+                managed.pop("codex")
+                planner.releasing = True
             if inner is not None or table is not None:
                 planner.actions.append(f"[keep] mcp:codex: '{name}' is user-owned or edited after setup; left unchanged")
     return text, changes, involved
@@ -578,6 +589,8 @@ def _check_codex_result(before_text: str, after_text: str, tpath: pathlib.Path, 
 
     def rest(data: dict[str, Any]) -> dict[str, Any]:
         servers = data.get("mcp_servers")
+        if servers is None:
+            servers = {}
         kept = {k: v for k, v in servers.items() if k not in changes and k not in base} if isinstance(servers, dict) else servers
         return {**data, "mcp_servers": kept}
 
@@ -589,8 +602,37 @@ def _check_codex_result(before_text: str, after_text: str, tpath: pathlib.Path, 
             raise ValueError(f"Refusing to change {tpath}: '{name}' would not parse to the intended configuration. Nothing was written.")
 
 
-def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
-    """Plan every target first (any ValueError aborts before a write), then write state, then the config files."""
+def _write_all(planner: SyncPlanner, items: list[tuple[pathlib.Path, str, str, bool]]) -> None:
+    """Write in order; if one write fails, put every file already touched back and re-raise (no half-applied state)."""
+    if not planner.apply:
+        for path, content, label, raw in items:
+            planner.write_text(path, content, label, raw)
+        return
+    snapshots: list[tuple[pathlib.Path, bytes | None]] = []
+    try:
+        for path, content, label, raw in items:
+            snapshots.append((path, path.read_bytes() if path.exists() else None))
+            planner.write_text(path, content, label, raw)
+    except BaseException:
+        stuck = []
+        for path, old in reversed(snapshots):
+            try:
+                if old is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != old:
+                    path.write_bytes(old)
+            except OSError:
+                stuck.append(str(path))
+        if stuck:
+            print(f"[sync] could not restore: {', '.join(stuck)}; copies are in {planner.backup_root}", file=sys.stderr)
+        raise
+
+
+def sync_mcp(planner: SyncPlanner, agents: set[str], opt_in_only: bool = False) -> None:
+    """Plan every target first (any ValueError aborts before a write), then write transactionally.
+
+    opt_in_only limits the run to opt-in servers and their ownership state; base servers are left exactly as they are.
+    """
     reg = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))
     servers = reg.get("servers", {})
     opt = opt_in_of(planner)
@@ -599,13 +641,13 @@ def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
         return {
             name: spec
             for name, spec in servers.items()
-            if agent_name in spec.get("targets", []) and spec.get("enabled")
+            if not opt_in_only and agent_name in spec.get("targets", []) and spec.get("enabled")
         }
 
     def opt_specs_for(agent_name: str) -> dict[str, dict[str, Any]]:
         return {n: sp for n, sp in servers.items() if sp.get("opt_in") and agent_name in sp.get("targets", [])}
 
-    pending: list[tuple[pathlib.Path, str, str]] = []
+    pending: list[tuple[pathlib.Path, str, str, bool]] = []
     # JSON targets: Claude (~/.claude.json mcpServers), Gemini (~/.gemini/settings.json), Antigravity (~/.gemini/config/mcp_config.json)
     json_targets = [
         ("claude", planner.home / ".claude.json"),
@@ -620,21 +662,21 @@ def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
         if not selected and not involved:
             continue
         data = _read_json_safe(tpath)
-        mcp_obj = data.get("mcpServers")
+        mcp_obj = data["mcpServers"] if "mcpServers" in data else {}  # missing is created; anything else must be an object
         if not isinstance(mcp_obj, dict):
-            if involved and mcp_obj is not None:
-                raise ValueError(f"mcpServers in {tpath} is not an object; refusing to replace it. Nothing was written.")
-            mcp_obj = {}
+            raise ValueError(f"mcpServers in {tpath} is not an object; refusing to replace it. Nothing was written.")
         for name, spec in selected.items():
             mcp_obj[name] = _format_mcp_json_entry(spec, agent_name)
         _plan_json_opt_in(planner, agent_name, mcp_obj, opt_specs)
         data["mcpServers"] = mcp_obj
-        pending.append((tpath, json.dumps(data, indent=2, ensure_ascii=False) + "\n", f"mcp:{agent_name}"))
+        pending.append((tpath, json.dumps(data, indent=2, ensure_ascii=False) + "\n", f"mcp:{agent_name}", False))
 
     # Codex (~/.codex/config.toml): the shared block keeps base servers; each opt-in server has its own marker block.
     if "codex" in agents:
         tpath = planner.home / ".codex" / "config.toml"
-        existing = tpath.read_text(encoding="utf-8") if tpath.exists() else ""
+        raw_existing = tpath.read_bytes().decode("utf-8") if tpath.exists() else ""
+        crlf = "\r\n" in raw_existing  # plan on LF text, write back with the file's own line endings
+        existing = raw_existing.replace("\r\n", "\n")
         base = enabled_for("codex")
         text = existing
         if base:
@@ -649,11 +691,13 @@ def sync_mcp(planner: SyncPlanner, agents: set[str]) -> None:
         if involved:
             _check_codex_result(existing, text, tpath, changes, set(base))
         if base or text != existing:
-            pending.append((tpath, text, "mcp:codex"))
+            pending.append((tpath, text.replace("\n", "\r\n") if crlf else text, "mcp:codex", True))
 
     state_item = _opt_in_state_item(planner)
-    for path, content, label in ([state_item] if state_item else []) + pending:
-        planner.write_text(path, content, label)  # state first: a half-finished run stays recoverable
+    state_item = (*state_item, False) if state_item else None
+    if state_item:  # adding ownership: record it first; dropping it: keep it until the files are done
+        pending = [*pending, state_item] if planner.releasing else [state_item, *pending]
+    _write_all(planner, pending)
 
 
 def render_models_ts(models: dict[str, Any]) -> str:
