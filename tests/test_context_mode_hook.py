@@ -163,6 +163,12 @@ def claude_servers(env, fn):
     edit_json(env.home / ".claude.json", lambda d: fn(d["mcpServers"], d))
 
 
+def enablement(env, content):
+    """~/.gemini/mcp-server-enablement.json, the file `gemini mcp disable/enable` maintains."""
+    path = env.home / ".gemini" / "mcp-server-enablement.json"
+    path.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+
+
 def gemini_settings(env, fn):
     edit_json(env.home / ".gemini" / "settings.json", lambda d: fn(d))
 
@@ -182,6 +188,11 @@ BREAKS = {
         "user edit": lambda e: gemini_settings(e, lambda d: d["mcpServers"][NAME].update({"timeout": 5})),
         "excluded": lambda e: gemini_settings(e, lambda d: d.setdefault("mcp", {}).update({"excluded": [NAME]})),
         "not in allowed": lambda e: gemini_settings(e, lambda d: d.setdefault("mcp", {}).update({"allowed": ["other"]})),
+        "empty allowed list": lambda e: gemini_settings(e, lambda d: d.setdefault("mcp", {}).update({"allowed": []})),
+        "excluded with other case": lambda e: gemini_settings(e, lambda d: d.setdefault("mcp", {}).update({"excluded": [" Context-Mode "]})),
+        "gemini mcp disable (enablement file)": lambda e: enablement(e, {NAME: {"enabled": False}}),
+        "enablement file unreadable": lambda e: enablement(e, "{{{"),
+        "enablement file not an object": lambda e: enablement(e, [1]),
         "unparsable config": lambda e: (e.home / ".gemini" / "settings.json").write_text("{{{", encoding="utf-8"),
     },
 }
@@ -217,6 +228,26 @@ class TestBridgeBehavior(unittest.TestCase):
                     self.assertFalse((env.home / ".agent-harness" / NAME).exists())
                     stop = env.run(agent, "Stop" if agent != "gemini" else "SessionEnd", {"session_id": "s1", "cwd": str(env.work)})
                     self.assertEqual((stop.stdout, env.calls()), ("", []))
+
+    def test_gemini_stays_on_for_states_gemini_itself_treats_as_enabled(self):
+        enabled_states = (lambda e: enablement(e, {}), lambda e: enablement(e, {NAME: {"enabled": True}}), lambda e: enablement(e, {"other": {"enabled": False}}),
+                          lambda e: enablement(e, {NAME: {}}), lambda e: enablement(e, {"Context-Mode": {"enabled": False}}),
+                          lambda e: gemini_settings(e, lambda d: d.setdefault("mcp", {}).update({"allowed": ["Other", " CONTEXT-MODE"]})),
+                          lambda e: gemini_settings(e, lambda d: d.setdefault("mcp", {}).update({"excluded": ["other"]})))
+        for index, mutate in enumerate(enabled_states):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as td:
+                env = Env(td)
+                mutate(env)
+                self.assertEqual(env.run("gemini", "BeforeTool", shell_payload(tool="read_file", cwd=str(env.work)), out=DENY).stdout, DENY + "\n")
+
+    def test_gemini_enable_after_disable_switches_the_bridge_back_on(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)
+            payload = shell_payload(tool="read_file", cwd=str(env.work))
+            enablement(env, {NAME: {"enabled": False}})
+            self.assertEqual(env.run("gemini", "BeforeTool", payload, out=DENY).stdout, "")
+            enablement(env, {})  # what `gemini mcp enable` leaves: the entry is removed
+            self.assertEqual(env.run("gemini", "BeforeTool", payload, out=DENY).stdout, DENY + "\n")
 
     def test_codex_without_a_toml_parser_stays_off(self):
         with tempfile.TemporaryDirectory() as td:
@@ -357,6 +388,86 @@ class TestCtxMeasurement(unittest.TestCase):
             self.assertNotIn("s", self.sandbox(env, "codex", "sess-x"))
             make_db(env.home, [("sess-x", "codex", "cmd", "ctx_execute", 321, 254, None, str(env.work.parent))], project="p-mine")
             self.assertEqual(self.sandbox(env, "codex", "sess-x")["s"], 321)  # the worktree contains the cwd
+
+    def test_explicit_call_ids_that_disagree_are_never_attributed(self):
+        """Regression: a same-session row recorded for another Claude call (ctx_index) was counted for this call."""
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)
+            make_db(env.home, [("sess-1", "claude-code", "index", "ctx_index", 1000, 60, "toolu_A", str(env.work))])
+            self.assertNotIn("s", self.sandbox(env, "claude", "sess-1", name="index", size=60, tool_use_id="toolu_B"))
+            self.assertEqual(self.sandbox(env, "claude", "sess-1", name="index", size=60, tool_use_id="toolu_A")["s"], 1000)
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)  # our call id on a row that names another agent session: the two trusted ids disagree
+            make_db(env.home, [("someone-else", "claude-code", "cmd", "ctx_execute", 5000, 254, "toolu_X", str(env.work))])
+            self.assertNotIn("s", self.sandbox(env, "claude", "sess-1", tool_use_id="toolu_X"))
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)  # a server-process row (no agent session) with our call id is still ours
+            make_db(env.home, [("mcp:srv", "claude-code", "cmd", "ctx_execute", 5000, 254, "toolu_X", str(env.work))])
+            self.assertEqual(self.sandbox(env, "claude", "sess-1", tool_use_id="toolu_X")["s"], 5000)
+
+    def test_our_call_id_wins_over_other_rows_of_the_same_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)
+            make_db(env.home, [("sess-1", "claude-code", "cmd", "ctx_execute", 111, 254, "toolu_A", str(env.work)),
+                               ("sess-1", "claude-code", "cmd", "ctx_execute", 222, 254, "toolu_B", str(env.work)),
+                               ("sess-1", "claude-code", "cmd", "ctx_execute", 333, 254, None, str(env.work))])
+            self.assertEqual(self.sandbox(env, "claude", "sess-1", tool_use_id="toolu_B")["s"], 222)
+            self.assertEqual(self.sandbox(env, "claude", "sess-1", tool_use_id="toolu_A")["s"], 111)
+            self.assertEqual(self.sandbox(env, "claude", "sess-1")["s"], 333)  # the one row left that is proven by the session alone
+
+    def spawn(self, env, agent, payload):
+        proc_env = env.env()
+        return subprocess.Popen([sys.executable, "-B", str(HOOK), "--agent", agent, "--event", "PostToolUse"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=proc_env), json.dumps(payload).encode("utf-8")
+
+    def test_parallel_hook_processes_count_one_official_row_once(self):
+        """Regression: lookup-then-append let parallel processes both count one 12000 B row (24000 B)."""
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)
+            make_db(env.home, [("sess-p", "codex", "cmd", "ctx_execute", 12000, 254, None, str(env.work))])
+            payload = {"session_id": "sess-p", "cwd": str(env.work), "tool_name": "mcp__context_mode__ctx_execute", "tool_input": {}, "tool_response": [{"type": "text", "text": "q" * 254}]}
+            procs = [self.spawn(env, "codex", payload) for _ in range(8)]
+            for proc, data in procs:
+                proc.stdin.write(data)
+                proc.stdin.close()
+            for proc, _ in procs:
+                self.assertEqual(proc.wait(timeout=60), 0)
+                proc.stdout.close(), proc.stderr.close()
+            ctx = [e for e in env.ledger("codex", "sess-p") if e["k"] == "ctx"]
+            self.assertEqual(len(ctx), 8)
+            self.assertEqual([e["s"] for e in ctx if "s" in e], [12000])
+            stats = json.loads(env.stats("--json", "--session", "sess-p").stdout)["scopes"]["누적: 세션 전체"]["ctx_measured"]
+            self.assertEqual((stats["sandbox_bytes"], stats["matched_calls"]), (12000, 1))
+
+    def test_parallel_calls_with_distinct_call_ids_each_keep_their_own_row(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)
+            make_db(env.home, [("sess-p", "claude-code", "cmd", "ctx_execute", 12000, 254, "toolu_1", str(env.work)),
+                               ("sess-p", "claude-code", "cmd", "ctx_execute", 7000, 254, "toolu_2", str(env.work))])
+            base = {"session_id": "sess-p", "cwd": str(env.work), "tool_name": "mcp__context-mode__ctx_execute", "tool_input": {}, "tool_response": [{"type": "text", "text": "q" * 254}]}
+            procs = [self.spawn(env, "claude", {**base, "tool_use_id": f"toolu_{i}"}) for i in (1, 2) for _ in range(3)]
+            for proc, data in procs:
+                proc.stdin.write(data)
+                proc.stdin.close()
+            for proc, _ in procs:
+                self.assertEqual(proc.wait(timeout=60), 0)
+                proc.stdout.close(), proc.stderr.close()
+            measured = sorted(e["s"] for e in env.ledger("claude", "sess-p") if e["k"] == "ctx" and "s" in e)
+            self.assertEqual(measured, [7000, 12000])  # replays of the same call add nothing
+
+    def test_parallel_ledger_appends_keep_every_line_intact(self):
+        """Regression: plain append mode lost or tore lines when hook processes wrote at once on Windows."""
+        code = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import context_mode_hook as h; p = pathlib.Path(sys.argv[2]);"
+                "[h.append_event(p, {'k': 'ctx', 'i': int(sys.argv[3]), 'n': n, 'pad': 'x' * 200}) for n in range(20)]")
+        with tempfile.TemporaryDirectory() as td:
+            ledger = pathlib.Path(td) / "l.jsonl"
+            procs = [subprocess.Popen([sys.executable, "-B", "-c", code, str(HOOK.parent), str(ledger), str(i)]) for i in range(8)]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=60), 0)
+            lines = ledger.read_text(encoding="utf-8").splitlines()
+            events = [json.loads(line) for line in lines]
+            self.assertEqual(sorted((e["i"], e["n"]) for e in events), [(i, n) for i in range(8) for n in range(20)])
+            self.assertFalse(pathlib.Path(str(ledger) + ".lock").exists())
 
     def test_ctx_index_rows_have_kind_index_and_are_included(self):
         with tempfile.TemporaryDirectory() as td:
@@ -513,6 +624,24 @@ class TestCtxGuardParity(unittest.TestCase):
             batch_obj = {"commands": [{"command": f"echo {FAKE_GH}"}], "queries": ["x"]}
             self.assertEqual(run_guard("secret_guard.py", agent, CTX_NAMES[agent] + "batch", batch_obj), "block", agent)
 
+    def test_secret_guard_still_scans_every_argument_not_only_the_code(self):
+        """Regression: adding the code to the scanned text must not drop intent, queries, language, file and the like."""
+        for agent in CTX_NAMES:
+            execute = CTX_NAMES[agent] + "execute"
+            batch = CTX_NAMES[agent] + "batch"
+            for args in ({"language": "shell", "code": "echo hi", "intent": f"find {FAKE_GH}"},
+                         {"language": "shell", "code": "echo hi", "file": f"x/{FAKE_GH}.log"},
+                         {"language": "shell", "code": "echo hi", "summary": FAKE_ASSIGN},
+                         {"language": "shell", "intent": f"find {FAKE_GH}"}):
+                self.assertEqual(run_guard("secret_guard.py", agent, execute, args), "block", (agent, sorted(args)))
+            for args in ({"commands": ["echo hi"], "queries": [f"token {FAKE_GH}"]},
+                         {"commands": [{"command": "echo hi", "label": FAKE_ASSIGN}], "queries": ["x"]},
+                         {"queries": [f"token {FAKE_GH}"]}):
+                self.assertEqual(run_guard("secret_guard.py", agent, batch, args), "block", (agent, sorted(args)))
+            self.assertEqual(run_guard("secret_guard.py", agent, CTX_NAMES[agent] + "search", {"queries": [f"token {FAKE_GH}"]}), "block", agent)
+            for args in ({"language": "shell", "code": "echo hi", "intent": "count the lines"}, {"commands": ["echo hi"], "queries": ["recent changes"]}):
+                self.assertEqual(run_guard("secret_guard.py", agent, execute if "code" in args else batch, args), "allow", agent)
+
     def test_secret_guard_has_no_false_positive_on_placeholders_or_plain_code(self):
         for agent in CTX_NAMES:
             for text in ("echo ${GITHUB_TOKEN}", "import os; print(os.environ['API_KEY'])", "grep -rn token src", "echo hello world"):
@@ -613,6 +742,25 @@ class TestPinAndRendering(unittest.TestCase):
             self.render(td)
             self.assertEqual(before, {p: p.read_bytes() for p in before})
 
+    def test_verify_reports_same_group_duplicates_and_the_untrusted_codex_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = self.render(td)
+            enabled = subprocess.run([sys.executable, "-B", str(OPT), "enable", NAME, "--agents", "claude,codex", "--apply", "--home", td, "--python-bin", sys.executable],
+                                     capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(enabled.returncode, 0, enabled.stderr)
+            claude = home / ".claude" / "settings.json"
+            data = json.loads(claude.read_text(encoding="utf-8"))
+            group = next(g for g in data["hooks"]["PostToolUse"] if "context_mode_hook.py" in json.dumps(g))
+            group["hooks"].append(json.loads(json.dumps(group["hooks"][0])))
+            claude.write_text(json.dumps(data), encoding="utf-8")
+            proc = subprocess.run([sys.executable, "-B", str(OPT), "verify", NAME, "--home", td, "--no-handshake"], capture_output=True, text=True, encoding="utf-8", check=False)
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("브리지 중복 claude: PostToolUse", proc.stdout)
+            if optional_mcp.sync.tomllib is not None:
+                self.assertIn(f"pre_tool_use:{optional_mcp.CTX_GUARD_LABEL}", proc.stdout)
+                self.assertIn("위험 명령 검사를 받지 않습니다", proc.stdout)
+                self.assertNotIn("trusted_hash", (home / ".codex" / "config.toml").read_text(encoding="utf-8"))  # never approved by the tool
+
     def test_status_wiring_trust_and_duplicate_detection(self):
         with tempfile.TemporaryDirectory() as td:
             home = self.render(td)
@@ -620,15 +768,24 @@ class TestPinAndRendering(unittest.TestCase):
             self.assertEqual(optional_mcp.hook_references(home, NAME), [])
             hooks_json = home / ".codex" / "hooks.json"
             if optional_mcp.sync.tomllib is not None:
-                untrusted = optional_mcp.codex_untrusted(home)
-                self.assertEqual(sorted(untrusted), ["post_tool_use", "pre_tool_use", "stop"])
+                guard = f"pre_tool_use:{optional_mcp.CTX_GUARD_LABEL}"
+                self.assertEqual(sorted(optional_mcp.codex_untrusted(home)), sorted(["post_tool_use", "pre_tool_use", guard, "stop"]))
                 data = json.loads(hooks_json.read_text(encoding="utf-8"))["hooks"]
-                lines = []
+                lines = {}
                 for ev, snake in (("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use"), ("Stop", "stop")):
                     for gi, group in enumerate(data[ev]):
-                        if "context_mode_hook.py" in group["hooks"][0]["command"]:
-                            lines.append(f"[hooks.state.'{hooks_json}:{snake}:{gi}:0']\ntrusted_hash = 'sha256:x'\n")
-                (home / ".codex" / "config.toml").write_text("".join(lines), encoding="utf-8")
+                        command = group["hooks"][0]["command"]
+                        key = guard if "risky_ops_guard.py" in command and "context_mode__ctx" in group.get("matcher", "") else snake if "context_mode_hook.py" in command else None
+                        if key:
+                            lines[key] = f"[hooks.state.'{hooks_json}:{snake}:{gi}:0']\ntrusted_hash = 'sha256:x'\n"
+                config = home / ".codex" / "config.toml"
+                config.write_text("".join(v for k, v in lines.items() if k != guard), encoding="utf-8")  # bridge trusted, the new guard is not
+                self.assertEqual(optional_mcp.codex_untrusted(home), [guard])
+                state_file = home / ".agent-harness" / "state.json"
+                state_file.write_text(json.dumps({**json.loads(state_file.read_text(encoding="utf-8")), "optional_mcp": {NAME: {"agents": ["codex"]}}}), encoding="utf-8")
+                shown = subprocess.run([sys.executable, "-B", str(OPT), "status", "--home", td], capture_output=True, text=True, encoding="utf-8", check=False).stdout
+                self.assertIn("Codex 신뢰 승인 필요: " + guard, shown)
+                config.write_text("".join(lines.values()), encoding="utf-8")
                 self.assertEqual(optional_mcp.codex_untrusted(home), [])
             claude = home / ".claude" / "settings.json"
             data = json.loads(claude.read_text(encoding="utf-8"))
@@ -640,6 +797,17 @@ class TestPinAndRendering(unittest.TestCase):
             data["hooks"]["PreToolUse"].append(json.loads(json.dumps(bridge_group)))  # a second copy of the bridge
             claude.write_text(json.dumps(data), encoding="utf-8")
             self.assertEqual(optional_mcp.hook_duplicates(home, "claude"), ["PreToolUse"])
+            data["hooks"]["PreToolUse"].pop()  # two handlers inside one group are duplicates too
+            next(g for g in data["hooks"]["PreToolUse"] if "context_mode_hook.py" in json.dumps(g))["hooks"].append(json.loads(json.dumps(bridge_group["hooks"][0])))
+            claude.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(optional_mcp.hook_duplicates(home, "claude"), ["PreToolUse"])
+            gemini_file = home / ".gemini" / "settings.json"
+            gdata = json.loads(gemini_file.read_text(encoding="utf-8"))
+            grp = next(g for g in gdata["hooks"]["AfterTool"] if "context_mode_hook.py" in json.dumps(g))
+            grp["hooks"].append(json.loads(json.dumps(grp["hooks"][0])))
+            gemini_file.write_text(json.dumps(gdata), encoding="utf-8")
+            self.assertEqual(optional_mcp.hook_duplicates(home, "gemini"), ["AfterTool"])
+            self.assertEqual(optional_mcp.hook_duplicates(home, "codex"), [])  # command + commandWindows of one handler is not a duplicate
             state = home / ".agent-harness" / "state.json"
             state.write_text(json.dumps({**json.loads(state.read_text(encoding="utf-8")), "optional_mcp": {NAME: {"agents": ["claude"]}}}), encoding="utf-8")
             status = subprocess.run([sys.executable, "-B", str(OPT), "status", "--home", td], capture_output=True, text=True, encoding="utf-8", check=False).stdout

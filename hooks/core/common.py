@@ -83,7 +83,6 @@ def extract_tool_info(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str
         val = args.get(key)
         if isinstance(val, str) and val:
             chunks.append(val)
-    chunks.extend(ctx_scripts(name, args))
     if not chunks and args:
         chunks.append(json.dumps(args, ensure_ascii=False))
 

@@ -75,6 +75,27 @@ def _under(path: str | None, cwd: str | None) -> bool:
     return b == a or b.startswith(a.rstrip("\\/") + os.sep)
 
 
+def _gemini_allows(settings: dict[str, Any], home: pathlib.Path) -> bool:
+    """Gemini CLI's own gate for an MCP server (canLoadServer + McpServerEnablementManager), names compared lowercase/trimmed:
+    `mcp.allowed` when present must list it, `mcp.excluded` must not, and ~/.gemini/mcp-server-enablement.json
+    (written by `gemini mcp disable`) must not turn it off. An enablement file that exists but cannot be read fails closed, as in Gemini."""
+    norm = lambda value: str(value).lower().strip()  # noqa: E731
+    mcp = settings.get("mcp") if isinstance(settings.get("mcp"), dict) else {}
+    if "allowed" in mcp and (not isinstance(mcp["allowed"], list) or NAME not in map(norm, mcp["allowed"])):
+        return False
+    if NAME in map(norm, mcp.get("excluded") or []):
+        return False
+    path = home / ".gemini" / "mcp-server-enablement.json"
+    if not path.exists():
+        return True
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        return False
+    state = config.get(NAME)  # Gemini looks the lowercase name up exactly
+    flag = state.get("enabled") if isinstance(state, dict) else None
+    return flag is None or flag not in (False, "")  # JS `enabled ?? true`: only a falsy, non-null value disables
+
+
 def installed(agent: str, cwd: str | None = None) -> bool:
     """True only when the agent's MCP entry for context-mode is the unedited one this harness wrote (digest equal
     to state.json), pinned to PINNED, and not switched off in the agent's own settings. Unsure means False."""
@@ -100,8 +121,7 @@ def installed(agent: str, cwd: str | None = None) -> bool:
             if not isinstance(table, dict) or digest(table) != managed:
                 return False
             if agent == "gemini":
-                mcp = settings.get("mcp") if isinstance(settings.get("mcp"), dict) else {}
-                if NAME in (mcp.get("excluded") or []) or (mcp.get("allowed") and NAME not in mcp["allowed"]):
+                if not _gemini_allows(settings, home):
                     return False
             else:
                 for root, project in (settings.get("projects") or {}).items():
@@ -187,27 +207,50 @@ def official_rows(agent: str, session: str, call_id: str | None, tool: str, retu
     A row counts only with a proof that it belongs to this agent session and project: its session_id equals the
     agent's session id (Codex, and Claude when the server sees CLAUDE_CODE_SESSION_ID), or its call_id equals the
     hook's tool_use_id (Claude). Gemini rows are keyed by the server process (`mcp:<id>`), which the hook cannot tie to
-    a session, so they never match. The row's worktree must contain the hook's cwd. No time window, no guessing."""
-    found: list[tuple[str, int]] = []
-    sql = ("SELECT seq, sandbox_bytes, worktree FROM events WHERE agent=? AND tool=? AND returned_bytes=? "
-           f"AND kind IN ({','.join('?' * len(ROW_KINDS))}) AND ")
+    a session, so they never match. The row's worktree must contain the hook's cwd. No time window, no guessing.
+
+    Both trusted identifiers must agree. A row that carries another explicit call id, or another agent's session id
+    next to our call id, belongs to someone else and is dropped. When rows with our call id exist, only those count."""
+    found: list[tuple[str, int, bool]] = []
     for db in glob.glob(str(pathlib.Path.home() / ".context-mode" / "projects" / "*" / "context.db")):
         try:
             con = sqlite3.connect(f"file:{pathlib.Path(db).as_posix()}?mode=ro", uri=True, timeout=1)
             try:
-                rows = con.execute(sql + "session_id=?", (AGENT_ID[agent], f"ctx_{tool}", returned, *ROW_KINDS, session)).fetchall()
-                if call_id:
-                    rows += con.execute(sql + "call_id=?", (AGENT_ID[agent], f"ctx_{tool}", returned, *ROW_KINDS, call_id)).fetchall()
+                call_col = "call_id" if any(r[1] == "call_id" for r in con.execute("PRAGMA table_info(events)")) else "NULL"
+                sql = (f"SELECT seq, sandbox_bytes, worktree, {call_col}, session_id FROM events WHERE agent=? AND tool=? AND returned_bytes=? "
+                       f"AND kind IN ({','.join('?' * len(ROW_KINDS))}) AND ")
+                args = (AGENT_ID[agent], f"ctx_{tool}", returned, *ROW_KINDS)
+                rows = con.execute(sql + "session_id=?", (*args, session)).fetchall()
+                if call_id and call_col != "NULL":
+                    rows += con.execute(sql + "call_id=?", (*args, call_id)).fetchall()
             finally:
                 con.close()
         except sqlite3.Error:
             continue
         seen = set()
-        for seq, sandbox, worktree in rows:
-            if seq not in seen and _under(worktree, cwd):
-                seen.add(seq)
-                found.append((f"{pathlib.Path(db).parent.name}:{seq}", int(sandbox)))
-    return found
+        for seq, sandbox, worktree, row_call, row_session in rows:
+            if seq in seen or not _under(worktree, cwd):
+                continue
+            seen.add(seq)
+            if call_id and row_call and row_call != call_id:
+                continue  # the server recorded another explicit call for this row
+            if call_id and row_call == call_id and row_session != session and not str(row_session).startswith("mcp:"):
+                continue  # our call id, but the row names another agent session
+            found.append((f"{pathlib.Path(db).parent.name}:{seq}", int(sandbox), bool(call_id) and row_call == call_id))
+    explicit = [r for r in found if r[2]]
+    return [(key, sandbox) for key, sandbox, _ in (explicit or found)]
+
+
+def claim(ledger: pathlib.Path, row_key: str) -> bool:
+    """Take one official row for this session. O_EXCL makes the take atomic across parallel hook processes, so a row is
+    never counted twice (a lookup-then-append of the ledger could let two processes count the same row)."""
+    marker = ledger.with_suffix(".claims") / re.sub(r"[^A-Za-z0-9_.-]", "_", row_key)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        return True
+    except OSError:
+        return False
 
 
 def cwd_tag(cwd: str | None) -> str:
@@ -235,9 +278,37 @@ def read_events(path: pathlib.Path) -> list[dict[str, Any]]:
 
 
 def append_event(path: pathlib.Path, event: dict[str, Any]) -> None:
+    """Append one JSON line. Parallel hook processes serialize on an O_EXCL lock file:
+    on Windows plain append mode loses or tears lines when processes write at once."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(event, separators=(",", ":")) + "\n")
+    lock = path.with_name(path.name + ".lock")
+    held = False
+    deadline = time.monotonic() + 3.0
+    while not held:
+        try:
+            os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            held = True
+        except (FileExistsError, PermissionError):  # Windows reports a lock that is being deleted as PermissionError
+            try:
+                if time.time() - lock.stat().st_mtime > 10:
+                    lock.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.003)
+        except OSError:
+            break
+    try:
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(event, separators=(",", ":")) + "\n")
+    finally:
+        if held:
+            try:
+                lock.unlink()
+            except OSError:
+                pass
 
 
 def since(events: list[dict[str, Any]], boundary: str, label: str | None = None) -> list[dict[str, Any]] | None:
@@ -310,11 +381,12 @@ def handle(agent: str, event: str, raw: str) -> str:
 
     if post and ctx_match and ledger:
         returned = text_bytes(response)
-        claimed = {e.get("claim") for e in read_events(ledger) if e.get("claim")}
         call_id = str(payload.get("tool_use_id") or "") or None
-        rows = [r for r in official_rows(agent, session, call_id, ctx_match.group(1), returned, cwd) if r[0] not in claimed]
+        marker_dir = ledger.with_suffix(".claims")
+        taken = {m.name for m in marker_dir.iterdir()} if marker_dir.is_dir() else set()
+        rows = [r for r in official_rows(agent, session, call_id, ctx_match.group(1), returned, cwd) if re.sub(r"[^A-Za-z0-9_.-]", "_", r[0]) not in taken]
         entry: dict[str, Any] = {"k": "ctx", "t": ctx_match.group(1), "ts": now_ms, "r": returned}
-        if len(rows) == 1:
+        if len(rows) == 1 and claim(ledger, rows[0][0]):
             entry.update({"claim": rows[0][0], "s": rows[0][1]})
         append_event(ledger, entry)
 

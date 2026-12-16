@@ -127,11 +127,16 @@ def hook_duplicates(home: pathlib.Path, agent: str) -> list[str]:
         hooks = sync._read_json_safe(home / rel).get("hooks", {})
     except ValueError:
         return []
-    return [ev for ev in events if sum(any("context_mode_hook.py" in c for c in _commands(g)) for g in hooks.get(ev, [])) > 1]  # per group: Codex also lists commandWindows
+    # Count handlers, not groups or command strings: one group can hold two handlers, and Codex lists command and commandWindows in one handler.
+    return [ev for ev in events if sum(any("context_mode_hook.py" in c for c in _commands(h)) for g in hooks.get(ev, []) for h in g.get("hooks", [])) > 1]
+
+
+CTX_GUARD_LABEL = "위험 명령 가드(ctx)"
 
 
 def codex_untrusted(home: pathlib.Path) -> list[str] | None:
-    """Bridge hooks in codex hooks.json without a trusted_hash entry (Codex runs only trusted hooks). None: cannot tell."""
+    """Hooks this feature adds to codex hooks.json (the bridge, and the risky-ops guard for ctx tools) without a
+    trusted_hash entry. Codex runs only trusted hooks, so an untrusted guard does not run. None: cannot tell."""
     cfg, hooks_path = home / ".codex" / "config.toml", home / ".codex" / "hooks.json"
     try:
         trusted = sync._toml_load(cfg.read_text(encoding="utf-8"), cfg).get("hooks", {}).get("state", {}) if cfg.exists() else {}
@@ -142,8 +147,11 @@ def codex_untrusted(home: pathlib.Path) -> list[str] | None:
     for ev, snake in (("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use"), ("Stop", "stop")):
         for gi, group in enumerate(hooks.get(ev, [])):
             for hi, handler in enumerate(group.get("hooks", [])):
-                if "context_mode_hook.py" in str(handler.get("command", "")) and "trusted_hash" not in trusted.get(f"{hooks_path}:{snake}:{gi}:{hi}", {}):
-                    missing.append(snake)
+                command = str(handler.get("command", ""))
+                label = snake if "context_mode_hook.py" in command else (
+                    f"{snake}:{CTX_GUARD_LABEL}" if "risky_ops_guard.py" in command and "context_mode__ctx" in str(group.get("matcher", "")) else None)
+                if label and "trusted_hash" not in trusted.get(f"{hooks_path}:{snake}:{gi}:{hi}", {}):
+                    missing.append(label)
     return missing
 
 
@@ -353,6 +361,8 @@ def run_verify(args: argparse.Namespace) -> int:
             problems.append(f"{agent} 브리지 훅 중복")
     if "codex" in enabled and (untrusted := codex_untrusted(home)):
         print(f"  Codex 신뢰 승인 필요: {','.join(untrusted)} (Codex에서 훅을 직접 승인하기 전에는 실행되지 않음)")
+        if any(CTX_GUARD_LABEL in u for u in untrusted):
+            print("  경고: 승인 전에는 Codex의 ctx_execute와 ctx_batch가 위험 명령 검사를 받지 않습니다.")
 
     runnable = []
     for agent in sorted(enabled):

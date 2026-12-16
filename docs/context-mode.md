@@ -42,9 +42,10 @@ python3 scripts/optional_mcp.py stats                           # 이 세션의 
 
 1. `state.json`의 `optional_mcp.context-mode.agents`에 그 에이전트가 있다.
 2. 그 CLI의 설정에 하네스가 쓴 MCP 항목이 **그대로** 있다. 항목의 소유 해시가 `state.json`의 `managed` 값과 같아야 합니다. 항목 삭제, `enabled = false`, 사용자 편집, 설정 파일을 읽을 수 없는 경우(Codex는 TOML 파서가 없는 경우 포함)는 모두 꺼진 것으로 봅니다.
-3. 항목의 인자가 브리지가 고정한 `context-mode@2.2.20`을 가리키고, Claude는 프로젝트의 `disabledMcpServers`에, Gemini는 `mcp.excluded`/`mcp.allowed`에 막혀 있지 않다.
+3. 항목의 인자가 브리지가 고정한 `context-mode@2.2.20`을 가리키고, Claude는 프로젝트의 `disabledMcpServers`에 막혀 있지 않다.
+4. Gemini는 CLI가 서버를 불러올 때 쓰는 규칙과 같은 판정을 한다. (a) `mcp.allowed` 키가 있으면(빈 목록 `[]` 포함) 그 목록에 이름이 있어야 하고, (b) `mcp.excluded`에 없어야 하며, 이름은 소문자와 앞뒤 공백 제거 후 비교합니다. (c) `~/.gemini/mcp-server-enablement.json`(`gemini mcp disable`이 쓰는 영구 비활성 파일)의 `context-mode` 항목이 `enabled: false`가 아니어야 합니다. 파일이 없으면 켜짐, 읽을 수 없거나 JSON 객체가 아니면 Gemini가 서버를 끄므로 꺼짐으로 봅니다.
 
-확인한 사실: 위 항목별로 임시 HOME에서 설정을 바꿔 가며 브리지가 아무 출력도 내지 않는 것을 시험했습니다. 확인하지 못한 것: Codex의 프로젝트 `.codex/config.toml` 또는 프로필, Gemini의 작업 폴더 `.gemini/settings.json`이 같은 이름의 서버를 덮어쓰는 경우, 에이전트 세션이 설정을 바꾸기 전에 시작되어 도구가 실제로는 보이지 않는 경우는 감지하지 못합니다. 그 경우 안내만 나가고 도구가 없을 수 있으며, 공통 지침이 "도구가 없으면 일반 명령으로 진행"을 규정합니다.
+확인한 사실: 위 항목별로 임시 HOME에서 설정을 바꿔 가며 브리지가 아무 출력도 내지 않는 것을 시험했습니다. Gemini의 영구 비활성은 번들에 들어 있는 실제 `McpServerEnablementManager` 클래스로 `disable`을 호출해 `{"context-mode":{"enabled":false}}`를 만들고 확인했습니다. Windows Gemini 0.71.1과 WSL Gemini 0.74.0 모두 20 KB 파일 `read_file`이 기준선에서는 차단되고 기록되었고, 비활성 뒤에는 출력도 기록도 없었으며(0건), `enable` 뒤(`{}`로 항목 삭제)에는 다시 차단과 기록이 돌아왔습니다. **두 버전 모두 `gemini mcp disable/enable` 명령 자체는 항상 `Server 'x' not found`로 끝납니다.** 번들의 `getMcpServersFromConfig`가 `{mcpServers, blockedServerNames}` 객체를 돌려주는데 이 명령은 그 객체의 키를 서버 이름으로 비교하기 때문이며(`mcp list`는 구조 분해를 해서 정상), 그래서 CLI 명령이 아니라 매니저 클래스를 직접 호출했습니다. 사용자는 이 파일을 대화형 `/mcp disable`로 만들 수 있으나 그 경로는 실제 TUI로 시험하지 않았습니다. 확인하지 못한 것: Codex의 프로젝트 `.codex/config.toml` 또는 프로필, Gemini의 작업 폴더 `.gemini/settings.json`이 같은 이름의 서버를 덮어쓰는 경우, `GEMINI_CLI_HOME`으로 홈을 옮긴 경우, 세션 안에서만 끄는 `--session` 비활성(메모리에만 있음), 에이전트 세션이 설정을 바꾸기 전에 시작되어 도구가 실제로는 보이지 않는 경우는 감지하지 못합니다. 그 경우 안내만 나가고 도구가 없을 수 있으며, 공통 지침이 "도구가 없으면 일반 명령으로 진행"을 규정합니다.
 
 **무엇을 호출하는가.** 이미 npm 캐시에 있는 고정 버전(`context-mode@2.2.20`)의 공식 `hook.mjs`를 `node`로 직접 실행합니다. `npx`로 부르면 호출마다 약 1.1초, 직접 실행하면 약 0.1초입니다. 캐시에 없거나 Node가 없거나, 공식 훅이 오류, 시간 초과(5초), JSON이 아닌 답을 내면 아무 출력 없이 통과시킵니다. 다운로드나 설치는 하지 않습니다. 공식 이벤트 중 사전 차단과 사후 대체만 쓰고 SessionStart, UserPromptSubmit, 편집 도구 계열은 쓰지 않습니다.
 
@@ -67,13 +68,13 @@ python3 scripts/optional_mcp.py stats                           # 이 세션의 
 **기존 보안 가드와의 관계.** 브리지는 가드를 대신하거나 우회하지 않습니다. `ctx_execute(code)`와 `ctx_batch(commands)`는 셸 명령을 실행하므로, 기존 `Bash`용 가드가 같은 규칙으로 판정하도록 가드 훅을 따로 더했습니다.
 
 - `agent-harness-risky-ops-guard-ctx`: 세 에이전트의 `ctx_execute`, `ctx_batch`에 `risky_ops_guard.py`를 적용합니다. `code`, `commands`(문자열 또는 `{command}`)를 셸 명령과 같은 규칙으로 보고, 여러 줄 스크립트는 줄 단위로도 봅니다(`Bash` 가드의 `^` 앵커는 첫 줄만 보기 때문입니다).
-- `agent-harness-secret-guard-ctx`: Gemini의 `ctx_*`에 `secret_guard.py`를 적용합니다. Claude와 Codex는 기존 `mcp__.*` matcher가 이미 덮고 있습니다. 세 에이전트 모두 `code`와 `commands`를 원문 그대로 검사합니다(JSON으로 직렬화하면 따옴표 이스케이프 때문에 `api_key = '...'` 패턴이 놓칩니다).
+- `agent-harness-secret-guard-ctx`: Gemini의 `ctx_*`에 `secret_guard.py`를 적용합니다. Claude와 Codex는 기존 `mcp__.*` matcher가 이미 덮고 있습니다. 세 에이전트 모두 **모든 인자**(`intent`, `queries`, `file`, `summary` 등)를 기존처럼 검사하고, 거기에 `code`와 `commands`를 원문 그대로 더해 검사합니다(JSON으로 직렬화하면 따옴표 이스케이프 때문에 `api_key = '...'` 패턴을 놓칩니다). 위험 명령(`risky_ops`)만 실행 범위인 `code`와 `commands`로 한정합니다. 세 CLI 모두 코드가 아닌 인자에만 모의 비밀이 있는 경우가 차단됨을 회귀 테스트로 확인합니다.
 - 기존 가드 훅의 matcher는 바꾸지 않았습니다. Codex는 훅 정의가 바뀌면 신뢰를 다시 받아야 하므로, 이미 승인된 기존 가드가 승인 해제되어 멈추는 일이 없게 하려는 것입니다. 대신 새 가드는 새 훅 그룹입니다.
 - 가드는 `opt_in`이 아니며 항상 fail-closed입니다. `ctx_*` 도구가 없는 환경에서는 matcher가 맞지 않아 실행되지 않습니다.
 - 검증: 위험 명령과 모의 비밀 입력(실제 비밀 아님)은 `Bash`와 같이 막히고, 평범한 `echo`, `git status`, `grep`, 환경변수 참조는 `Bash`와 같이 통과합니다. Gemini에서 위험 명령은 기존 가드와 같은 `ask`로 판정되며, 비대화형 실행에서는 승인을 기다리며 멈춥니다.
 - 알려진 기존 한계: `risky_ops_guard`는 `git clean -fdx`처럼 `fd` 뒤에 다른 옵션이 붙으면 잡지 못하고, Claude `PowerShell` 도구는 가드 범위 밖입니다. 이번에 바꾸지 않았습니다.
 
-**Codex 신뢰 승인.** Codex는 훅마다 사용자가 승인한(`trusted_hash`) 것만 실행합니다. 새 훅(브리지 3개와 `ctx` 가드 1개)은 동기화한 뒤 Codex에서 한 번 승인해야 동작합니다. 하네스는 대신 승인하지 않으며 `status`와 `verify`가 승인이 필요한 항목을 알려 줍니다. 승인 전에는 명령이 평소처럼 실행되며, 승인 전의 Codex `ctx_execute`는 새 가드가 돌지 않으므로 `risky_ops` 검사를 받지 않습니다(`secret_guard`는 기존 `mcp__.*`로 계속 검사). 새 그룹이 기존 그룹 뒤에 붙으므로 기존 훅의 승인 기록은 유지됩니다.
+**Codex 신뢰 승인.** Codex는 훅마다 사용자가 승인한(`trusted_hash`) 것만 실행합니다. 새 훅(브리지 3개와 `ctx` 가드 1개)은 동기화한 뒤 Codex에서 한 번 승인해야 동작합니다. 하네스는 대신 승인하지 않으며 `status`와 `verify`가 승인이 필요한 항목을 알려 줍니다. 새 `ctx` 위험 명령 가드가 미승인이면 `verify`가 따로 경고합니다. 같은 그룹 안에 브리지 핸들러가 둘 이상 있는 중복도 `verify`가 보고합니다(그룹 단위가 아니라 핸들러 단위로 셉니다). 승인 전에는 명령이 평소처럼 실행되며, 승인 전의 Codex `ctx_execute`는 새 가드가 돌지 않으므로 `risky_ops` 검사를 받지 않습니다(`secret_guard`는 기존 `mcp__.*`로 계속 검사). 새 그룹이 기존 그룹 뒤에 붙으므로 기존 훅의 승인 기록은 유지됩니다.
 
 **Gemini 훅 제한 시간.** Gemini CLI는 훅 `timeout`을 **밀리초**로 읽습니다. 이전 렌더링은 초 단위 값(예: 10)을 그대로 넣어서 Gemini의 모든 하네스 훅(`secret_guard`, `risky_ops_guard` 포함)이 `Hook timed out after 10ms`로 즉시 실패하고 통과했습니다. 이제 Gemini에는 `timeout_sec`을 밀리초로 바꿔 씁니다. 이 수정으로 Gemini의 기존 가드가 처음으로 실제 차단을 합니다.
 
@@ -95,7 +96,7 @@ python3 scripts/optional_mcp.py stats --since <작업명>    # 누적, 이번 �
 | 항목 | 의미와 한계 |
 |---|---|
 | ctx 호출 수 | 그 에이전트 세션에서 훅이 실행을 확인한 `ctx_*` 호출. 훅이 실행되지 않은 호출(Codex 미승인 등)은 세지 못합니다. 이때 `공식 훅 미실행` 횟수와 0회 호출을 구별해서 봅니다. |
-| ctx 절감 | 공식 DB의 행이 **이 에이전트 세션과 프로젝트의 것임이 증명될 때만** `샌드박스 B → 반환 B`를 기록합니다. 증명은 (a) 행의 `session_id`가 에이전트 세션 ID와 같고 `worktree`가 훅의 작업 폴더를 포함하거나, (b) Claude의 행 `call_id`가 훅의 `tool_use_id`와 같을 때이며, 도구, 에이전트, 반환 바이트도 같고 같은 후보가 정확히 하나여야 합니다. 시간 창이나 최근 DB 같은 추측은 쓰지 않습니다. 증명이 없으면 `측정 불가`입니다. `ctx_index`는 `kind=index` 행이라 함께 봅니다. |
+| ctx 절감 | 공식 DB의 행이 **이 에이전트 세션과 프로젝트의 것임이 증명될 때만** `샌드박스 B → 반환 B`를 기록합니다. 증명은 (a) 행의 `session_id`가 에이전트 세션 ID와 같고 `worktree`가 훅의 작업 폴더를 포함하거나, (b) Claude의 행 `call_id`가 훅의 `tool_use_id`와 같을 때이며, 도구, 에이전트, 반환 바이트도 같고 같은 후보가 정확히 하나여야 합니다. 두 증명이 서로 어긋나면(행이 다른 `call_id`를 가졌거나, 같은 `call_id`인데 다른 세션) 그 행은 쓰지 않고, 신뢰할 수 있는 ID가 충돌하면 `측정 불가`입니다. 같은 `call_id`의 행이 있으면 그 행만 후보로 봅니다. 한 행을 두 번 세지 않도록 행마다 `<원장>.claims/` 아래에 `O_EXCL`로 표식 파일을 만들어 선점하며, 병렬 프로세스 8개가 같은 행을 동시에 봐도 한 번만 세어집니다(읽고 쓰는 방식은 12000 B를 24000 B로 센 적이 있었습니다). 시간 창이나 최근 DB 같은 추측은 쓰지 않습니다. 증명이 없으면 `측정 불가`입니다. `ctx_index`는 `kind=index` 행이라 함께 봅니다. |
 | 훅 안내 | 공식 훅이 큰 읽기나 덤프를 차단하고 `ctx_*` 호출을 안내한 횟수. 모델이 그 안내를 따랐는지는 호출 수로 따로 봅니다. |
 | 출력 대체 | Claude와 Gemini에서 훅이 큰 출력을 줄인 경우 `원문 B → 대체문 B`. 원문은 에이전트가 훅에 넘긴 크기입니다(Claude는 자체 30,000 B 상한이 먼저 적용됩니다). |
 
