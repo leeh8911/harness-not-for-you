@@ -95,7 +95,7 @@ def verify_repo() -> list[str]:
 
     # 4b. Opt-in MCP servers stay off by default, pinned, and free of installer/hook entry points
     registry = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))
-    hook_registry = (REPO_ROOT / "hooks" / "manifests" / "hooks.registry.json").read_text(encoding="utf-8")
+    hook_defs = json.loads((REPO_ROOT / "hooks" / "manifests" / "hooks.registry.json").read_text(encoding="utf-8")).get("hooks", [])
     for name, spec in registry.get("servers", {}).items():
         if not spec.get("opt_in"):
             continue
@@ -106,8 +106,19 @@ def verify_repo() -> list[str]:
             errors.append(f"mcp/registry.json: opt-in server '{name}' must pin '<package>@x.y.z' in args")
         if {"setup", "hook", "upgrade"} & set(args):
             errors.append(f"mcp/registry.json: opt-in server '{name}' must run the MCP server only (no setup/hook/upgrade)")
-        if name in hook_registry:
-            errors.append(f"hooks/manifests/hooks.registry.json must not reference opt-in server '{name}'")
+        pin = next((m.group(1) for a in args if (m := re.fullmatch(re.escape(spec.get("package", "?")) + r"@(\d+\.\d+\.\d+)", a))), None)
+        for hdef in hook_defs:
+            if name in json.dumps(hdef) and hdef.get("opt_in") != name:
+                errors.append(f"hooks.registry.json: '{hdef.get('id')}' references opt-in server '{name}' without opt_in")
+            if hdef.get("opt_in") != name:
+                continue
+            if hdef.get("fail_closed"):
+                errors.append(f"hooks.registry.json: opt-in hook '{hdef.get('id')}' must fail open")
+            if not set(hdef.get("agents", [])) <= set(spec.get("targets", [])):
+                errors.append(f"hooks.registry.json: opt-in hook '{hdef.get('id')}' targets agents the server does not support")
+            script = REPO_ROOT / "hooks" / "core" / hdef.get("script", "?")
+            if not script.is_file() or f'PINNED = "{pin}"' not in script.read_text(encoding="utf-8"):
+                errors.append(f"hooks/core/{hdef.get('script')}: PINNED must equal the registry pin {pin}")
 
     # 5. Secret / PII scan across tracked files
     for f in REPO_ROOT.rglob("*"):

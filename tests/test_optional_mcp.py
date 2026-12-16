@@ -72,8 +72,13 @@ class TestRegistryContract(unittest.TestCase):
         self.assertRegex(" ".join(spec["args"]), r"context-mode@\d+\.\d+\.\d+")
         self.assertEqual(spec["args"][-1], "server")
         self.assertTrue({"setup", "hook", "upgrade"}.isdisjoint(spec["args"]))
-        hooks = (REPO_ROOT / "hooks" / "manifests" / "hooks.registry.json").read_text(encoding="utf-8")
-        self.assertNotIn(NAME, hooks)
+        hook_defs = json.loads((REPO_ROOT / "hooks" / "manifests" / "hooks.registry.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertTrue(any(h.get("opt_in") == NAME for h in hook_defs))
+        for hdef in hook_defs:
+            if NAME in json.dumps(hdef):
+                self.assertEqual(hdef.get("opt_in"), NAME)
+                self.assertFalse(hdef["fail_closed"])
+                self.assertEqual(hdef["script"], "context_mode_hook.py")
 
     def test_launch_wraps_npx_only_on_windows_and_adds_agent_id(self):
         spec = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))["servers"][NAME]
@@ -93,7 +98,7 @@ class TestEnableDisable(unittest.TestCase):
             home = seeded_home(td)
             self.assertIsNone(claude_entry(home))
             self.assertNotIn(NAME, (home / ".codex" / "config.toml").read_text(encoding="utf-8"))
-            self.assertNotIn(NAME, (home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIsNone(gemini_entry(home))
 
     def test_dry_run_writes_nothing_and_apply_registers_without_hooks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -129,7 +134,7 @@ class TestEnableDisable(unittest.TestCase):
             self.assertEqual(run(OPT, "disable", NAME, "--home", td, "--apply").returncode, 0)
             self.assertIsNone(claude_entry(home))
             self.assertNotIn(NAME, (home / ".codex" / "config.toml").read_text(encoding="utf-8"))
-            self.assertNotIn(NAME, (home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIsNone(gemini_entry(home))
             self.assertIn("context7", (home / ".codex" / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(run(SYNC, "--check", "--home", td).returncode, 0)
 

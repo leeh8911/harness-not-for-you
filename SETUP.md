@@ -76,7 +76,7 @@ python3 -m unittest discover -s tests -v
    - Context7: 원격 URL 사용 시 별도 키 불필요(선택적 `CONTEXT7_API_KEY`)
 2. **네이티브 플러그인 설치**: `plugins/manifest.json`에 기록된 각 에이전트별 공식 설치 명령어 안내 (예: Claude `/plugin install ...`, Codex `/plugins`, Antigravity `agy plugin install ...`).
 3. **RTK(선택)**: `rtk --version`이 `1.2.0` 이상인지 확인하고, 필요 시 `hooks/rtk-wrapper.sh`를 활성화합니다.
-4. **선택 MCP(context-mode, 기본 꺼짐)**: 필요할 때만 `scripts/optional_mcp.py enable context-mode`(미리보기) → `--apply` → `verify` 순서로 켭니다. 훅은 설치하지 않습니다. 절차와 측정 결과는 `docs/context-mode.md`를 봅니다. Windows와 WSL은 각각 켭니다.
+4. **선택 MCP(context-mode, 기본 꺼짐)**: 필요할 때만 `scripts/optional_mcp.py enable context-mode`(미리보기) → `--apply` → `verify` 순서로 켭니다. 하네스 훅 브리지(`context_mode_hook.py`)는 릴리스와 함께 설치되지만 켠 에이전트에서만 동작하고, Codex에서는 새 훅을 한 번 신뢰 승인해야 합니다(`status`가 알려 줍니다). 업스트림 `context-mode setup`은 쓰지 않습니다. 절차, 에이전트별 동작, 종료 통계(`optional_mcp.py stats`)와 측정 결과는 `docs/context-mode.md`를 봅니다. Windows와 WSL은 각각 켭니다.
 5. **세션 재시작**: Claude Code / Codex / T3 Code는 세션 시작 시 훅·설정을 스냅샷하므로 새 세션에서 적용 여부를 확인합니다.
 
 ---
