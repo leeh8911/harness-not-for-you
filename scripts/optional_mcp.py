@@ -120,6 +120,16 @@ def hook_wiring(home: pathlib.Path, agent: str) -> list[str]:
     return [ev for ev in events if not any("context_mode_hook.py" in c for g in hooks.get(ev, []) for c in _commands(g))]
 
 
+def hook_duplicates(home: pathlib.Path, agent: str) -> list[str]:
+    """Events where the bridge is wired more than once (two copies would double every ledger entry and official hook run)."""
+    rel, events = HOOK_FILES[agent]
+    try:
+        hooks = sync._read_json_safe(home / rel).get("hooks", {})
+    except ValueError:
+        return []
+    return [ev for ev in events if sum(any("context_mode_hook.py" in c for c in _commands(g)) for g in hooks.get(ev, [])) > 1]  # per group: Codex also lists commandWindows
+
+
 def codex_untrusted(home: pathlib.Path) -> list[str] | None:
     """Bridge hooks in codex hooks.json without a trusted_hash entry (Codex runs only trusted hooks). None: cannot tell."""
     cfg, hooks_path = home / ".codex" / "config.toml", home / ".codex" / "hooks.json"
@@ -237,26 +247,78 @@ def probe_hook(agent: str, tmp: str) -> str:
     return "OK"
 
 
+# The session id each CLI exports to the commands it runs (checked with the real CLIs). Gemini CLI exports none.
+SESSION_ENV = {"codex": ("CODEX_THREAD_ID", "CODEX_SESSION_ID"), "claude": ("CLAUDE_CODE_SESSION_ID",), "gemini": ()}
+
+
+def load_ledgers(home: pathlib.Path) -> list[tuple[pathlib.Path, dict[str, Any], list[dict[str, Any]]]]:
+    out = []
+    for path in sorted((home / ".agent-harness" / bridge.NAME).glob("*.jsonl")):
+        events = bridge.read_events(path)
+        meta = next((e for e in events if e.get("k") == "meta"), None)
+        if meta and meta.get("session"):
+            out.append((path, meta, events))
+    return out
+
+
+def pick_ledger(ledgers: list[Any], session: str | None) -> tuple[Any, str]:
+    """The ledger of the caller's session, or (None, reason). Never guesses between sessions."""
+    def mine(item: Any) -> bool:
+        if session:
+            return item[1]["session"].startswith(session)
+        return any(os.environ.get(v) == item[1]["session"] for v in SESSION_ENV.get(item[1]["agent"], ()))
+    if not session and not any(os.environ.get(v) for names in SESSION_ENV.values() for v in names):
+        return None, "세션을 식별할 수 없음 (CLI가 세션 ID 환경변수를 주지 않음. --session <id> 필요)"
+    hits = [item for item in ledgers if mine(item)]
+    if len(hits) == 1:
+        return hits[0], ""
+    return None, "일치하는 세션 기록이 없음 (훅이 기록하지 않았거나, 이 CLI가 세션 ID 환경변수를 주지 않음. --session <id>로 지정)" if not hits else "여러 세션 기록과 일치함 (--session을 더 길게 지정)"
+
+
+def describe(scope: str, events: list[dict[str, Any]]) -> list[str]:
+    s = bridge.summarize(events)
+    calls, m, rp = s["ctx_calls"], s["ctx_measured"], s["replacements"]
+    lines = [f"  [{scope}]",
+             "    ctx 호출: " + (", ".join(f"{k} {v}" for k, v in sorted(calls["by_tool"].items())) or "0회") + f" (작업 호출 {calls['work_calls']}회)",
+             "    ctx 절감: " + (f"측정 {m['matched_calls']}회, 측정 불가 {m['unmeasurable_calls']}회 | 샌드박스 {m['sandbox_bytes']} B → 반환 {m['returned_bytes']} B (순 {m['net_bytes_kept_out']} B)" if m else "대상 호출 없음"),
+             f"    훅 안내(큰 읽기·덤프 차단): {s['redirects']}회 | 출력 대체: " + (f"{rp['count']}회, 원문 {rp['original_bytes']} B → {rp['replacement_bytes']} B (순 {rp['net_bytes_kept_out']} B)" if rp else "없음")]
+    if s["hook_unavailable"]:
+        lines.append(f"    공식 훅 미실행: {s['hook_unavailable']}회 (패키지 캐시 없음 또는 오류)")
+    return lines
+
+
 def run_stats(args: argparse.Namespace) -> int:
+    """Live read of the session ledger, so the answer already covers the current response.
+
+    Scopes: 누적 (whole session), 이번 응답 (after the last response end), and with --since LABEL the events after
+    the mark set by --mark LABEL. A caller that cannot be tied to one session gets `측정 불가`, never a guess."""
     home = pathlib.Path(args.home).expanduser().resolve() if args.home else pathlib.Path.home()
-    files = sorted((home / ".agent-harness" / bridge.NAME).glob("*.summary.json"), key=lambda f: f.stat().st_mtime, reverse=True)
-    rows = [json.loads(f.read_text(encoding="utf-8")) for f in files]
-    rows = [r for r in rows if not args.session or r["session"].startswith(args.session)][: args.limit]
-    if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    item, why = pick_ledger(load_ledgers(home), args.session)
+    if item is None:
+        print(f"측정 불가: {why}")
+        if args.json:
+            print(json.dumps({"measurable": False, "reason": why}, ensure_ascii=False))
+        return 1
+    path, meta, events = item
+    if args.mark:
+        bridge.append_event(path, {"k": "mark", "label": args.mark, "ts": int(time.time() * 1000)})
+        print(f"표식 '{args.mark}' 기록 (이후 `stats --since {args.mark}`로 증분 확인)")
         return 0
-    if not rows:
-        print("기록된 세션이 없습니다. (opt-in된 에이전트에서 세션이 끝나면 생깁니다)")
-    for r in rows:
-        calls = r["ctx_calls"]
-        print(f"[{r['agent']}] 세션 {r['session']} (갱신 {r['updated_at']})")
-        print("  ctx 호출: " + (", ".join(f"{k} {v}" for k, v in sorted(calls["by_tool"].items())) or "0회") + f" (작업 호출 {calls['work_calls']}회)")
-        m = r["ctx_measured"]
-        print("  ctx 절감: " + (f"측정 {m['matched_calls']}회, 측정 불가 {m['unmeasurable_calls']}회 | 샌드박스 {m['sandbox_bytes']} B → 반환 {m['returned_bytes']} B (순 {m['net_bytes_kept_out']} B)" if m else "측정 불가 (공식 DB 행과 1:1로 맞은 호출 없음)"))
-        rp = r["replacements"]
-        print(f"  훅 안내(큰 읽기·덤프 차단): {r['redirects']}회 | 출력 대체: " + (f"{rp['count']}회, 원문 {rp['original_bytes']} B → {rp['replacement_bytes']} B (순 {rp['net_bytes_kept_out']} B)" if rp else "없음"))
-        if r["hook_unavailable"]:
-            print(f"  공식 훅 미실행: {r['hook_unavailable']}회 (패키지 캐시 없음 또는 오류)")
+    scopes: list[tuple[str, list[dict[str, Any]]]] = [("누적: 세션 전체", events)]
+    current = bridge.since(events, "turn")
+    scopes.append(("이번 응답: 마지막 응답 종료 이후", current if current is not None else events))
+    if args.since:
+        part = bridge.since(events, "mark", args.since)
+        if part is None:
+            print(f"측정 불가: 표식 '{args.since}'이(가) 없음 (먼저 `stats --mark {args.since}`)")
+            return 1
+        scopes.append((f"표식 '{args.since}' 이후", part))
+    if args.json:
+        print(json.dumps({"agent": meta["agent"], "session": meta["session"], "scopes": {n: bridge.summarize(e) for n, e in scopes}}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"[{meta['agent']}] 세션 {meta['session']}")
+    for name, evs in scopes:
+        print("\n".join(describe(name, evs)))
     return 0
 
 
@@ -286,6 +348,9 @@ def run_verify(args: argparse.Namespace) -> int:
         print(f"  훅 연결 {agent}: {'정상' if not missing else '누락 ' + ','.join(missing) + ' (sync.py로 갱신)'}")
         if missing:
             problems.append(f"{agent} 하네스 훅 누락")
+        if dup := hook_duplicates(home, agent):
+            print(f"  브리지 중복 {agent}: {','.join(dup)} (같은 이벤트에 2번 이상 연결됨)")
+            problems.append(f"{agent} 브리지 훅 중복")
     if "codex" in enabled and (untrusted := codex_untrusted(home)):
         print(f"  Codex 신뢰 승인 필요: {','.join(untrusted)} (Codex에서 훅을 직접 승인하기 전에는 실행되지 않음)")
 
@@ -340,21 +405,24 @@ def run_status(args: argparse.Namespace) -> int:
                 print(f"  {agent}: opt-in {'켜짐' if agent in on else '꺼짐'} | {STATE_TEXT[state]}")
                 if agent in on:
                     missing = hook_wiring(home, agent)
-                    print(f"    훅: {'연결됨' if not missing else '누락 ' + ','.join(missing)}")
+                    print(f"    훅: {'연결됨' if not missing else '누락 ' + ','.join(missing)}" + (f" | 중복 {','.join(d)}" if (d := hook_duplicates(home, agent)) else ""))
         if "codex" in on and (untrusted := codex_untrusted(home)):
             print(f"  Codex 신뢰 승인 필요: {','.join(untrusted)}")
     return 0
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():  # an agent reads this output as UTF-8; the Windows pipe default would be the ANSI code page
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Manage opt-in MCP servers from mcp/registry.json (default: dry-run).")
     sub = parser.add_subparsers(dest="cmd", required=True)
     for cmd in ("enable", "disable", "verify", "status", "stats"):
         p = sub.add_parser(cmd)
         p.add_argument("--home", default=None, help="Target HOME (use a temp directory for tests).")
         if cmd == "stats":
-            p.add_argument("--session", default=None, help="Session id (prefix) to show.")
-            p.add_argument("--limit", type=int, default=10)
+            p.add_argument("--session", default=None, help="Agent session id (default: the id the CLI exports in its environment).")
+            p.add_argument("--mark", default=None, help="Record a boundary label for this session (task start).")
+            p.add_argument("--since", default=None, help="Also show only what happened after the boundary set with --mark.")
             p.add_argument("--json", action="store_true")
         if cmd in ("status", "stats"):
             continue

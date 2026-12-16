@@ -26,7 +26,7 @@ python3 scripts/optional_mcp.py enable context-mode --apply    # 2. 적용 (변�
 python3 scripts/optional_mcp.py verify context-mode            # 3. 등록, 훅 연결, 중복 훅 부재, 실제 MCP 호출, 공식 훅 발동 확인
 python3 scripts/optional_mcp.py disable context-mode --apply   # 되돌리기 (하네스가 쓴 항목만 제거)
 python3 scripts/optional_mcp.py status                          # 에이전트별 켜짐, 설치 상태, 훅 연결, Codex 신뢰 여부
-python3 scripts/optional_mcp.py stats                           # 세션별 호출 수와 절감 기록 (--session ID, --json)
+python3 scripts/optional_mcp.py stats                           # 이 세션의 누적, 이번 응답, 표식 이후 (--mark/--since 작업명, --session ID, --json)
 ```
 
 - `--agents claude,codex`처럼 대상을 줄일 수 있습니다. `enable`은 선택한 에이전트를 기존 선택에 더하고, `disable`은 선택한 에이전트만 뺍니다. `--home <임시 경로>`로 격리 환경에서 먼저 시험할 수 있습니다.
@@ -38,7 +38,13 @@ python3 scripts/optional_mcp.py stats                           # 세션별 호�
 
 `hooks/core/context_mode_hook.py` 하나가 `sync.py`의 기존 관리 그룹으로 Claude Code, Codex, Gemini CLI에 렌더링됩니다. Antigravity는 업스트림이 지원하지 않아 제외합니다. 사용자가 둔 훅, 기존 보안 가드(`secret_guard`, `risky_ops_guard`), RTK와 나란히 동작하고 다시 동기화해도 중복되지 않습니다.
 
-**언제 동작하는가.** `state.json`의 `optional_mcp.context-mode.agents`에 그 에이전트가 있을 때만 동작합니다. 켜지 않았거나 `disable` 했으면 즉시 종료하며 아무것도 기록하지 않습니다. 서버를 켠 뒤에는 `enable`이 훅을 따로 쓰지 않고, 릴리스를 동기화할 때 훅이 설치됩니다.
+**언제 동작하는가.** 세 조건이 모두 맞을 때만 동작합니다. 하나라도 틀리거나 확인하지 못하면 안내, 차단, 공식 훅 실행, 기록을 모두 하지 않고 즉시 종료합니다.
+
+1. `state.json`의 `optional_mcp.context-mode.agents`에 그 에이전트가 있다.
+2. 그 CLI의 설정에 하네스가 쓴 MCP 항목이 **그대로** 있다. 항목의 소유 해시가 `state.json`의 `managed` 값과 같아야 합니다. 항목 삭제, `enabled = false`, 사용자 편집, 설정 파일을 읽을 수 없는 경우(Codex는 TOML 파서가 없는 경우 포함)는 모두 꺼진 것으로 봅니다.
+3. 항목의 인자가 브리지가 고정한 `context-mode@2.2.20`을 가리키고, Claude는 프로젝트의 `disabledMcpServers`에, Gemini는 `mcp.excluded`/`mcp.allowed`에 막혀 있지 않다.
+
+확인한 사실: 위 항목별로 임시 HOME에서 설정을 바꿔 가며 브리지가 아무 출력도 내지 않는 것을 시험했습니다. 확인하지 못한 것: Codex의 프로젝트 `.codex/config.toml` 또는 프로필, Gemini의 작업 폴더 `.gemini/settings.json`이 같은 이름의 서버를 덮어쓰는 경우, 에이전트 세션이 설정을 바꾸기 전에 시작되어 도구가 실제로는 보이지 않는 경우는 감지하지 못합니다. 그 경우 안내만 나가고 도구가 없을 수 있으며, 공통 지침이 "도구가 없으면 일반 명령으로 진행"을 규정합니다.
 
 **무엇을 호출하는가.** 이미 npm 캐시에 있는 고정 버전(`context-mode@2.2.20`)의 공식 `hook.mjs`를 `node`로 직접 실행합니다. `npx`로 부르면 호출마다 약 1.1초, 직접 실행하면 약 0.1초입니다. 캐시에 없거나 Node가 없거나, 공식 훅이 오류, 시간 초과(5초), JSON이 아닌 답을 내면 아무 출력 없이 통과시킵니다. 다운로드나 설치는 하지 않습니다. 공식 이벤트 중 사전 차단과 사후 대체만 쓰고 SessionStart, UserPromptSubmit, 편집 도구 계열은 쓰지 않습니다.
 
@@ -56,20 +62,44 @@ python3 scripts/optional_mcp.py stats                           # 세션별 호�
 - Codex에서는 공식 훅이 `curl`, `wget`, `gradle`, `mvn`도 `ctx_execute`로 보내도록 차단합니다. 업스트림 정책이며 이 하네스가 바꾸지 않습니다.
 - Claude 안내문은 업스트림이 플러그인 이름(`mcp__plugin_context-mode_context-mode__...`)으로 고정해 둡니다. 하네스가 등록한 이름은 `mcp__context-mode__...`라서 브리지가 출력의 이름만 바꿉니다.
 - 브리지는 4,096 B 이하의 도구 출력은 공식 훅에 보내지 않습니다. 대체할 것이 없고, 공식 PostToolUse가 출력 **전체를 로컬 DB에 저장**하기 때문입니다. Codex는 대체가 불가능해서 ctx 도구 호출에만 PostToolUse를 겁니다.
-- 공식 PostToolUse가 받는 큰 출력은 `~/.context-mode`의 SQLite에 원문 그대로 남습니다(로컬에만 있음). 출력에 비밀이 섞였다면 같은 곳에 남으므로 `ctx_purge`로 지웁니다.
+- **로컬 DB에 남는 것.** 공식 서버와 훅은 프로젝트별 `~/.context-mode/projects/<해시>/context.db`에 명령(`key` 열의 `ctx_execute:<코드>` 정규화 문자열), 작업 경로(`worktree`, `path`), 출력 원문(`body`와 FTS `chunks`)을 저장합니다. 비밀이 명령이나 출력에 섞이면 같은 곳에 남습니다. `ctx_purge`의 `session`은 업스트림 소스상 `events` 행만 지우고(`DELETE FROM events WHERE session_id`), `intent`나 `ctx_index`로 색인한 `chunks`와 `sources`는 남깁니다. 색인까지 지우려면 `source`(이름 지정) 또는 `project`(프로젝트 전체)를 쓰고, 이 하네스는 `session` 삭제가 색인 삭제를 보장한다고 가정하지 않습니다.
 
-**Codex 신뢰 승인.** Codex는 훅마다 사용자가 승인한(`trusted_hash`) 것만 실행합니다. 새 훅은 동기화한 뒤 Codex에서 한 번 승인해야 동작합니다. 하네스는 대신 승인하지 않으며 `status`와 `verify`가 승인이 필요한 항목을 알려 줍니다. 승인 전에는 명령이 평소처럼 실행됩니다. 이 변경으로 Codex 훅 그룹이 늘어도 기존 훅의 승인 기록은 유지됩니다(새 그룹이 뒤에 붙기 때문입니다).
+**기존 보안 가드와의 관계.** 브리지는 가드를 대신하거나 우회하지 않습니다. `ctx_execute(code)`와 `ctx_batch(commands)`는 셸 명령을 실행하므로, 기존 `Bash`용 가드가 같은 규칙으로 판정하도록 가드 훅을 따로 더했습니다.
+
+- `agent-harness-risky-ops-guard-ctx`: 세 에이전트의 `ctx_execute`, `ctx_batch`에 `risky_ops_guard.py`를 적용합니다. `code`, `commands`(문자열 또는 `{command}`)를 셸 명령과 같은 규칙으로 보고, 여러 줄 스크립트는 줄 단위로도 봅니다(`Bash` 가드의 `^` 앵커는 첫 줄만 보기 때문입니다).
+- `agent-harness-secret-guard-ctx`: Gemini의 `ctx_*`에 `secret_guard.py`를 적용합니다. Claude와 Codex는 기존 `mcp__.*` matcher가 이미 덮고 있습니다. 세 에이전트 모두 `code`와 `commands`를 원문 그대로 검사합니다(JSON으로 직렬화하면 따옴표 이스케이프 때문에 `api_key = '...'` 패턴이 놓칩니다).
+- 기존 가드 훅의 matcher는 바꾸지 않았습니다. Codex는 훅 정의가 바뀌면 신뢰를 다시 받아야 하므로, 이미 승인된 기존 가드가 승인 해제되어 멈추는 일이 없게 하려는 것입니다. 대신 새 가드는 새 훅 그룹입니다.
+- 가드는 `opt_in`이 아니며 항상 fail-closed입니다. `ctx_*` 도구가 없는 환경에서는 matcher가 맞지 않아 실행되지 않습니다.
+- 검증: 위험 명령과 모의 비밀 입력(실제 비밀 아님)은 `Bash`와 같이 막히고, 평범한 `echo`, `git status`, `grep`, 환경변수 참조는 `Bash`와 같이 통과합니다. Gemini에서 위험 명령은 기존 가드와 같은 `ask`로 판정되며, 비대화형 실행에서는 승인을 기다리며 멈춥니다.
+- 알려진 기존 한계: `risky_ops_guard`는 `git clean -fdx`처럼 `fd` 뒤에 다른 옵션이 붙으면 잡지 못하고, Claude `PowerShell` 도구는 가드 범위 밖입니다. 이번에 바꾸지 않았습니다.
+
+**Codex 신뢰 승인.** Codex는 훅마다 사용자가 승인한(`trusted_hash`) 것만 실행합니다. 새 훅(브리지 3개와 `ctx` 가드 1개)은 동기화한 뒤 Codex에서 한 번 승인해야 동작합니다. 하네스는 대신 승인하지 않으며 `status`와 `verify`가 승인이 필요한 항목을 알려 줍니다. 승인 전에는 명령이 평소처럼 실행되며, 승인 전의 Codex `ctx_execute`는 새 가드가 돌지 않으므로 `risky_ops` 검사를 받지 않습니다(`secret_guard`는 기존 `mcp__.*`로 계속 검사). 새 그룹이 기존 그룹 뒤에 붙으므로 기존 훅의 승인 기록은 유지됩니다.
 
 **Gemini 훅 제한 시간.** Gemini CLI는 훅 `timeout`을 **밀리초**로 읽습니다. 이전 렌더링은 초 단위 값(예: 10)을 그대로 넣어서 Gemini의 모든 하네스 훅(`secret_guard`, `risky_ops_guard` 포함)이 `Hook timed out after 10ms`로 즉시 실패하고 통과했습니다. 이제 Gemini에는 `timeout_sec`을 밀리초로 바꿔 씁니다. 이 수정으로 Gemini의 기존 가드가 처음으로 실제 차단을 합니다.
 
-**종료 통계.** 훅이 본 호출만 세어 `~/.agent-harness/context-mode/<agent>-<session>.jsonl`에 쌓고, Claude와 Codex는 `Stop`, Gemini는 `SessionEnd`에서 `*.summary.json`으로 합칩니다(Claude와 Codex의 `Stop`은 응답이 끝날 때마다 실행되므로 그 세션의 누적값으로 덮어씁니다). 기록에는 도구 이름과 바이트 수만 있고 명령, 경로, 프롬프트, 출력은 없습니다. 조회는 `optional_mcp.py stats`입니다.
+**통계.** 훅이 본 호출만 세어 `~/.agent-harness/context-mode/<agent>-<session>.jsonl`에 쌓습니다. `stats`는 응답이 끝나기를 기다리지 않고 이 기록을 **그 자리에서** 읽으므로 첫 응답 중에도 지금까지의 호출이 나옵니다. 기록에는 도구 이름, 바이트 수, 작업 폴더의 해시만 있고 명령, 경로, 프롬프트, 출력은 없습니다.
+
+```bash
+python3 scripts/optional_mcp.py stats --mark <작업명>     # 작업 시작 표식
+python3 scripts/optional_mcp.py stats --since <작업명>    # 누적, 이번 응답, 표식 이후를 나눠 표시
+```
+
+| 범위 | 의미 |
+|---|---|
+| 누적: 세션 전체 | 그 에이전트 세션이 시작된 뒤 전부 |
+| 이번 응답 | 마지막 응답 종료(Claude와 Codex는 `Stop`) 이후. 첫 응답에서는 세션 전체와 같습니다. Gemini는 `SessionEnd`만 있어 세션 종료 때만 경계가 생깁니다. |
+| 표식 이후 | `--mark`로 남긴 시점 이후. 여러 응답에 걸친 작업의 증분은 이것만 맞습니다. |
+
+호출 세션은 CLI가 명령에 넘기는 세션 ID 환경변수로 찾습니다. 실제 CLI에서 확인한 값은 Claude `CLAUDE_CODE_SESSION_ID`, Codex `CODEX_THREAD_ID`와 `CODEX_SESSION_ID`입니다. **Gemini CLI는 세션 ID를 주지 않아** `--session <id>`를 직접 지정해야 하고, 그렇지 않으면 `측정 불가`로 끝납니다(종료 코드 1). 에이전트 종류가 다른 ID는 선택에 쓰지 않으며, 한 세션으로 정해지지 않으면 추측하지 않습니다.
 
 | 항목 | 의미와 한계 |
 |---|---|
 | ctx 호출 수 | 그 에이전트 세션에서 훅이 실행을 확인한 `ctx_*` 호출. 훅이 실행되지 않은 호출(Codex 미승인 등)은 세지 못합니다. 이때 `공식 훅 미실행` 횟수와 0회 호출을 구별해서 봅니다. |
-| ctx 절감 | 호출 직후(5초 이내) 공식 DB에 생긴 같은 도구, 같은 반환 바이트의 행이 **하나일 때만** `샌드박스 B → 반환 B`를 기록합니다. 행이 없거나 여러 개면 `측정 불가`입니다. 출력이 작으면 순 절감이 음수일 수 있습니다(응답 머리글 때문). |
+| ctx 절감 | 공식 DB의 행이 **이 에이전트 세션과 프로젝트의 것임이 증명될 때만** `샌드박스 B → 반환 B`를 기록합니다. 증명은 (a) 행의 `session_id`가 에이전트 세션 ID와 같고 `worktree`가 훅의 작업 폴더를 포함하거나, (b) Claude의 행 `call_id`가 훅의 `tool_use_id`와 같을 때이며, 도구, 에이전트, 반환 바이트도 같고 같은 후보가 정확히 하나여야 합니다. 시간 창이나 최근 DB 같은 추측은 쓰지 않습니다. 증명이 없으면 `측정 불가`입니다. `ctx_index`는 `kind=index` 행이라 함께 봅니다. |
 | 훅 안내 | 공식 훅이 큰 읽기나 덤프를 차단하고 `ctx_*` 호출을 안내한 횟수. 모델이 그 안내를 따랐는지는 호출 수로 따로 봅니다. |
 | 출력 대체 | Claude와 Gemini에서 훅이 큰 출력을 줄인 경우 `원문 B → 대체문 B`. 원문은 에이전트가 훅에 넘긴 크기입니다(Claude는 자체 30,000 B 상한이 먼저 적용됩니다). |
+
+확인한 사실(실제 CLI, 모의 모델): Claude와 Codex의 `ctx_execute`는 행의 세션 ID가 에이전트 세션과 같아 `57490 B → 235 B`로 측정되었고, Claude 행에는 `call_id`도 있었습니다. Gemini의 행은 서버 프로세스(`mcp:<id>`)로만 기록되어 세션과 연결할 방법이 없으므로 `측정 불가`입니다. 이전 판은 같은 `mcp:` 행 하나를 다른 세션의 호출마다 각각 세었고, 이를 제거했습니다.
 
 프로젝트 누적값(`ctx_stats`의 all-time)과 세션 값을 섞지 않습니다. 토큰은 추정하지 않으며 바이트만 기록합니다.
 
@@ -121,7 +151,8 @@ python3 scripts/optional_mcp.py stats                           # 세션별 호�
 ## 한계
 
 - 훅 브리지의 실제 효과(모델이 안내를 따르는 비율, 세션 토큰)는 측정하지 않았습니다. 훅이 발동하고 안내와 대체가 모델에 전달되는 것까지만 확인했고, 위 비교 실험 수치는 훅 없는 상태의 값입니다. 업스트림 수치(README 벤치)는 검증하지 않은 인용입니다.
-- 훅 검증은 임시 HOME의 실제 Claude Code 2.1.347, Codex 0.178, Gemini CLI 0.71.1과 로컬 모의 모델로 했습니다. 실제 모델이 안내를 따르는지는 확인하지 못했습니다. Codex는 이 실험에서만 `--dangerously-bypass-hook-trust`를 썼고 사용자 설정에는 신뢰를 기록하지 않았습니다.
+- 훅 검증은 임시 HOME의 실제 Claude Code 2.1.347, Codex 0.178, Gemini CLI 0.71.1과 로컬 모의 모델로 했습니다. **T3 Code 앱 안의 실제 에이전트 세션(Codex 643개 명령 중 `ctx` 0회였던 환경)에서는 측정하지 않았습니다.** 모의 모델은 정해진 호출만 하므로 실제 모델이 안내를 따르는지는 확인하지 못했습니다. Codex는 이 실험에서만 `--dangerously-bypass-hook-trust`를 썼고 사용자 설정에는 신뢰를 기록하지 않았습니다.
+- 동시에 여러 에이전트 세션이 같은 작업공간에서 도는 경우와 다른 프로젝트의 경우는 단위 테스트(가짜 공식 DB)로만 확인했습니다.
 - 로그 1세트, Windows 1대, 모델 없음입니다. 모델이 도구를 얼마나 잘 고르는지, 실제 세션 토큰은 측정하지 않았습니다.
 - 정확도는 이 4문항과 2개 검색에 한정됩니다. RTK는 설치된 0.21.1로만 확인했고 SETUP.md가 권장하는 1.2.0 이상에서는 다를 수 있습니다.
 - Claude, Codex, Gemini 모두 임시 HOME에서 `mcp list`로 항목을 읽는 것을 확인했습니다. Gemini는 `Connected`였고 Claude는 작업 폴더 신뢰 전이라 `Not checked`였으며 Codex는 `enabled`였습니다. 실제 대화 세션에서의 도구 호출은 하지 않았습니다.

@@ -3,8 +3,31 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from typing import Any
+
+# context-mode MCP tool names: Claude mcp__context-mode__ctx_x (plugin: mcp__plugin_context-mode_context-mode__ctx_x),
+# Codex mcp__context_mode__ctx_x, Gemini mcp_context-mode_ctx_x.
+CTX_TOOL = re.compile(r"^mcp__?(?:plugin_context-mode_)?context[-_]mode__?ctx_([a-z]+)$")
+CTX_RUNNERS = ("execute", "batch")  # tools that run caller-supplied code or commands
+
+
+def ctx_scripts(name: str, args: dict[str, Any]) -> list[str]:
+    """Shell/code text a ctx_execute (code) or ctx_batch (commands) call would run; [] for any other tool."""
+    hit = CTX_TOOL.match(name or "")
+    if not hit or hit.group(1) not in CTX_RUNNERS:
+        return []
+    out: list[str] = []
+    code = args.get("code")
+    if isinstance(code, str) and code.strip():
+        out.append(code)
+    commands = args.get("commands")
+    for item in commands if isinstance(commands, list) else []:
+        cmd = item.get("command") if isinstance(item, dict) else item
+        if isinstance(cmd, str) and cmd.strip():
+            out.append(cmd)
+    return out
 
 
 def read_payload() -> dict[str, Any]:
@@ -60,6 +83,7 @@ def extract_tool_info(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str
         val = args.get(key)
         if isinstance(val, str) and val:
             chunks.append(val)
+    chunks.extend(ctx_scripts(name, args))
     if not chunks and args:
         chunks.append(json.dumps(args, ensure_ascii=False))
 

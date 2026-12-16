@@ -37,6 +37,38 @@
       }
     },
     {
+      "id": "agent-harness-risky-ops-guard-ctx",
+      "script": "risky_ops_guard.py",
+      "covers": "context-mode",
+      "agents": [
+        "claude",
+        "codex",
+        "gemini"
+      ],
+      "phase": "pre_tool",
+      "fail_closed": true,
+      "timeout_sec": 10,
+      "matchers": {
+        "claude": "mcp__.*context-mode__ctx_(execute|batch)",
+        "codex": "mcp__.*context_mode__ctx_(execute|batch)",
+        "gemini": "mcp_context-mode_ctx_(execute|batch)"
+      }
+    },
+    {
+      "id": "agent-harness-secret-guard-ctx",
+      "script": "secret_guard.py",
+      "covers": "context-mode",
+      "agents": [
+        "gemini"
+      ],
+      "phase": "pre_tool",
+      "fail_closed": true,
+      "timeout_sec": 10,
+      "matchers": {
+        "gemini": "mcp_context-mode_ctx_.*"
+      }
+    },
+    {
       "id": "agent-harness-constraint-diff-gate",
       "script": "constraint_diff_gate.py",
       "phase": "stop",

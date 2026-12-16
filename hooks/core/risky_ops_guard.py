@@ -7,7 +7,7 @@ import argparse
 import re
 import sys
 
-from common import emit_allow, emit_block, extract_command, extract_tool_info, read_payload
+from common import ctx_scripts, emit_allow, emit_block, extract_command, extract_tool_info, read_payload
 
 RISKY_COMMAND_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("Destructive recursive delete (rm -rf)", re.compile(r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r)\b")),
@@ -41,9 +41,11 @@ def main() -> int:
     if "_raw" in payload:
         return emit_block(args.agent, args.event, "risky-ops-guard: malformed hook payload (fail-closed).")
 
-    _, tool_args, _ = extract_tool_info(payload)
+    tool_name, tool_args, _ = extract_tool_info(payload)
     cmd = extract_command(tool_args)
     hit = check_command(cmd)
+    for script in ctx_scripts(tool_name, tool_args):  # ctx_execute code / ctx_batch commands run in a shell too
+        hit = hit or check_command(script) or next((h for line in script.splitlines() if (h := check_command(line.strip()))), None)
     if hit:
         reason = (
             f"[risky-ops-guard] High-risk operation detected: {hit}. "

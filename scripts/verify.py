@@ -108,6 +108,10 @@ def verify_repo() -> list[str]:
             errors.append(f"mcp/registry.json: opt-in server '{name}' must run the MCP server only (no setup/hook/upgrade)")
         pin = next((m.group(1) for a in args if (m := re.fullmatch(re.escape(spec.get("package", "?")) + r"@(\d+\.\d+\.\d+)", a))), None)
         for hdef in hook_defs:
+            if hdef.get("covers") == name:
+                if hdef.get("opt_in") or not hdef.get("fail_closed"):
+                    errors.append(f"hooks.registry.json: guard '{hdef.get('id')}' covering '{name}' must stay fail-closed and not be opt-in")
+                continue
             if name in json.dumps(hdef) and hdef.get("opt_in") != name:
                 errors.append(f"hooks.registry.json: '{hdef.get('id')}' references opt-in server '{name}' without opt_in")
             if hdef.get("opt_in") != name:

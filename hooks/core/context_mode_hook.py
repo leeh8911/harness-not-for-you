@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Opt-in bridge to the pinned context-mode hook, plus a per-session usage ledger.
 
-Runs only for agents switched on with scripts/optional_mcp.py. It calls the official hook (`hook.mjs`) of the
-pinned package that is already in the npm cache, never downloads or installs anything, and fails open: any
-missing piece, error, timeout, or non-JSON answer leaves the tool call untouched.
+Runs only where the agent is switched on with scripts/optional_mcp.py AND its MCP entry is still the unedited,
+harness-written, pinned one (see `installed`). Anything else (switched off, entry deleted, disabled, edited,
+unreadable) makes the bridge do nothing: no redirect, no replacement, no official hook run, no ledger.
+It calls the official hook (`hook.mjs`) of the pinned package that is already in the npm cache, never downloads or
+installs anything, and fails open: any missing piece, error, timeout, or non-JSON answer leaves the tool call alone.
 
 Events: PreToolUse/BeforeTool (official redirect to ctx_*), PostToolUse/AfterTool (official output replacement
-and ctx call accounting), Stop/SessionEnd (write the session summary). Only tool names and byte counts are
-recorded, never commands, paths, prompts, or output.
+and ctx call accounting), Stop/SessionEnd (response boundary). Only tool names and byte counts are recorded, never
+commands, paths, prompts, or output. The existing secret/risky-ops guards are separate hooks and are not touched.
 """
 
 from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import pathlib
@@ -25,6 +28,16 @@ import sys
 import time
 from typing import Any
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
+
+from common import CTX_TOOL
+
 PINNED = "2.2.20"  # keep equal to mcp/registry.json (tests enforce it)
 NAME = "context-mode"
 AGENT_ID = {"claude": "claude-code", "codex": "codex", "gemini": "gemini"}
@@ -32,21 +45,70 @@ PLUGIN_PREFIX = "mcp__plugin_context-mode_context-mode__"
 CLAUDE_PREFIX = "mcp__context-mode__"
 REPLACE_TRIGGER_BYTES = 4096  # upstream REPLACE_TRIGGER_BYTES: smaller output is never replaced
 HOOK_TIMEOUT_SEC = 5
-MATCH_WINDOW_MS = HOOK_TIMEOUT_SEC * 1000  # the hook runs right after the call, so its official row is at most this old
 WORK_TOOLS = ("execute", "batch", "index", "search")
 SANDBOX_TOOLS = ("execute", "batch", "index")  # tools whose output stays in the sandbox, so savings apply
-CTX_TOOL = re.compile(r"^mcp__?(?:plugin_context-mode_)?context[-_]mode__?ctx_([a-z]+)$")
+ROW_KINDS = ("cmd", "index")  # official event kinds written by ctx_execute/ctx_batch/ctx_search and ctx_index
 
 
 def harness_dir() -> pathlib.Path:
     return pathlib.Path.home() / ".agent-harness"
 
 
-def enabled_for(agent: str) -> bool:
+def digest(value: Any) -> str:
+    """Same ownership digest as scripts/sync.py (_digest); a test keeps the two equal."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _json(path: pathlib.Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(path.name)
+    return data
+
+
+def _under(path: str | None, cwd: str | None) -> bool:
+    """True when `cwd` is `path` or inside it."""
+    if not path or not cwd:
+        return False
+    norm = lambda p: os.path.normcase(os.path.realpath(p))  # noqa: E731
+    a, b = norm(path), norm(cwd)
+    return b == a or b.startswith(a.rstrip("\\/") + os.sep)
+
+
+def installed(agent: str, cwd: str | None = None) -> bool:
+    """True only when the agent's MCP entry for context-mode is the unedited one this harness wrote (digest equal
+    to state.json), pinned to PINNED, and not switched off in the agent's own settings. Unsure means False."""
     try:
-        state = json.loads((harness_dir() / "state.json").read_text(encoding="utf-8"))
-        return agent in state["optional_mcp"][NAME]["agents"]
-    except (OSError, ValueError, KeyError, TypeError):
+        home = pathlib.Path.home()
+        opt = _json(harness_dir() / "state.json")["optional_mcp"][NAME]
+        if agent not in opt["agents"]:
+            return False
+        managed = opt["managed"][agent]
+        if agent == "codex":
+            if tomllib is None:
+                return False
+            cfg = home / ".codex" / "config.toml"
+            text = cfg.read_text(encoding="utf-8")
+            table = (tomllib.loads(text).get("mcp_servers") or {}).get(NAME)
+            block = re.search(rf"\n?^# BEGIN AGENT-HARNESS OPT-IN MCP {NAME}\n([\s\S]*?)^# END AGENT-HARNESS OPT-IN MCP {NAME}\n?", text, re.MULTILINE)
+            if not isinstance(table, dict) or not block or digest({"effective": table, "text": block.group(1).strip()}) != managed:
+                return False
+        else:
+            settings_path = home / ".claude.json" if agent == "claude" else home / ".gemini" / "settings.json"
+            settings = _json(settings_path)
+            table = settings["mcpServers"][NAME]
+            if not isinstance(table, dict) or digest(table) != managed:
+                return False
+            if agent == "gemini":
+                mcp = settings.get("mcp") if isinstance(settings.get("mcp"), dict) else {}
+                if NAME in (mcp.get("excluded") or []) or (mcp.get("allowed") and NAME not in mcp["allowed"]):
+                    return False
+            else:
+                for root, project in (settings.get("projects") or {}).items():
+                    if _under(root, cwd) and isinstance(project, dict) and NAME in (project.get("disabledMcpServers") or []):
+                        return False
+        return f"{NAME}@{PINNED}" in (table.get("args") or [])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
@@ -119,27 +181,37 @@ def decision_of(out: dict[str, Any]) -> tuple[str | None, str]:
     return out.get("decision"), str(out.get("reason") or "")
 
 
-def official_rows(agent: str, session: str, tool: str, returned: int, now_ms: int) -> list[tuple[str, int, bool]]:
-    """Rows (claim key, sandbox_bytes, is_this_agent_session) the official MCP server wrote for this call.
+def official_rows(agent: str, session: str, call_id: str | None, tool: str, returned: int, cwd: str | None) -> list[tuple[str, int]]:
+    """Rows (claim key, sandbox_bytes) the official MCP server wrote for exactly this call, or [].
 
-    The server keys rows by the agent session when the agent passes it (Codex) and by its own process (`mcp:<id>`) otherwise."""
-    found: list[tuple[str, int, bool]] = []
-    dbs = sorted(glob.glob(str(pathlib.Path.home() / ".context-mode" / "projects" / "*" / "context.db")), key=os.path.getmtime, reverse=True)
-    for db in dbs[:5]:
+    A row counts only with a proof that it belongs to this agent session and project: its session_id equals the
+    agent's session id (Codex, and Claude when the server sees CLAUDE_CODE_SESSION_ID), or its call_id equals the
+    hook's tool_use_id (Claude). Gemini rows are keyed by the server process (`mcp:<id>`), which the hook cannot tie to
+    a session, so they never match. The row's worktree must contain the hook's cwd. No time window, no guessing."""
+    found: list[tuple[str, int]] = []
+    sql = ("SELECT seq, sandbox_bytes, worktree FROM events WHERE agent=? AND tool=? AND returned_bytes=? "
+           f"AND kind IN ({','.join('?' * len(ROW_KINDS))}) AND ")
+    for db in glob.glob(str(pathlib.Path.home() / ".context-mode" / "projects" / "*" / "context.db")):
         try:
             con = sqlite3.connect(f"file:{pathlib.Path(db).as_posix()}?mode=ro", uri=True, timeout=1)
             try:
-                rows = con.execute(
-                    "SELECT seq, sandbox_bytes, session_id FROM events WHERE kind='cmd' AND tool=? AND agent=? "
-                    "AND returned_bytes=? AND (session_id=? OR session_id LIKE 'mcp:%') AND created_at>=?",
-                    (f"ctx_{tool}", AGENT_ID[agent], returned, session, now_ms - MATCH_WINDOW_MS),
-                ).fetchall()
+                rows = con.execute(sql + "session_id=?", (AGENT_ID[agent], f"ctx_{tool}", returned, *ROW_KINDS, session)).fetchall()
+                if call_id:
+                    rows += con.execute(sql + "call_id=?", (AGENT_ID[agent], f"ctx_{tool}", returned, *ROW_KINDS, call_id)).fetchall()
             finally:
                 con.close()
         except sqlite3.Error:
             continue
-        found += [(f"{pathlib.Path(db).parent.name}:{seq}", int(sb), sid == session) for seq, sb, sid in rows]
+        seen = set()
+        for seq, sandbox, worktree in rows:
+            if seq not in seen and _under(worktree, cwd):
+                seen.add(seq)
+                found.append((f"{pathlib.Path(db).parent.name}:{seq}", int(sandbox)))
     return found
+
+
+def cwd_tag(cwd: str | None) -> str:
+    return hashlib.sha256(os.path.normcase(os.path.realpath(cwd or "")).encode("utf-8")).hexdigest()[:12] if cwd else ""
 
 
 def ledger_path(agent: str, session: str) -> pathlib.Path:
@@ -164,11 +236,22 @@ def read_events(path: pathlib.Path) -> list[dict[str, Any]]:
 
 def append_event(path: pathlib.Path, event: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(event, separators=(",", ":")) + "\n")
 
 
-def summarize(agent: str, session: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+def since(events: list[dict[str, Any]], boundary: str, label: str | None = None) -> list[dict[str, Any]] | None:
+    """Events after the last `turn` (response end) or the last `mark` with this label. None: no such boundary."""
+    index = None
+    for i, e in enumerate(events):
+        if e.get("k") == boundary and (boundary == "turn" or e.get("label") == label):
+            index = i
+    if index is None:
+        return events if boundary == "turn" else None
+    return events[index + 1:]
+
+
+def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
     by_tool: dict[str, int] = {}
     ctx = [e for e in events if e.get("k") == "ctx"]
     for e in ctx:
@@ -178,12 +261,6 @@ def summarize(agent: str, session: str, events: list[dict[str, Any]]) -> dict[st
     sandbox = sum(e["s"] for e in matched)
     returned = sum(e["r"] for e in matched)
     return {
-        "schema": 1,
-        "agent": agent,
-        "session": session,
-        "package": f"{NAME}@{PINNED}",
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "scope": "this agent session only (hook-observed executions)",
         "ctx_calls": {"by_tool": by_tool, "work_calls": sum(by_tool.get(t, 0) for t in WORK_TOOLS)},
         "ctx_measured": {
             "matched_calls": len(matched),
@@ -191,7 +268,7 @@ def summarize(agent: str, session: str, events: list[dict[str, Any]]) -> dict[st
             "sandbox_bytes": sandbox,
             "returned_bytes": returned,
             "net_bytes_kept_out": sandbox - returned,
-        } if matched else None,
+        } if matched or any(e["t"] in SANDBOX_TOOLS for e in ctx) else None,
         "redirects": sum(1 for e in events if e.get("k") == "redirect"),
         "replacements": {
             "count": len(repl),
@@ -203,20 +280,15 @@ def summarize(agent: str, session: str, events: list[dict[str, Any]]) -> dict[st
     }
 
 
-def write_summary(agent: str, session: str, path: pathlib.Path) -> None:
-    summary = summarize(agent, session, read_events(path))
-    target = path.with_suffix(".summary.json")
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
-
-
 def handle(agent: str, event: str, raw: str) -> str:
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except ValueError:
         return ""
     if not isinstance(payload, dict):
+        return ""
+    cwd = str(payload.get("cwd") or "") or None
+    if not installed(agent, cwd):
         return ""
     session = str(payload.get("session_id") or "")
     ledger = ledger_path(agent, session) if session else None
@@ -226,26 +298,27 @@ def handle(agent: str, event: str, raw: str) -> str:
 
     if event in ("Stop", "SessionEnd"):
         if ledger and ledger.exists():
-            write_summary(agent, session, ledger)
+            append_event(ledger, {"k": "turn", "ts": now_ms})
         return ""
 
     post = event in ("PostToolUse", "AfterTool")
     response = payload.get("tool_response")
     if post and not ctx_match and text_bytes(response) <= REPLACE_TRIGGER_BYTES:
         return ""  # short output: nothing to replace, nothing journaled
+    if ledger and not ledger.exists():
+        append_event(ledger, {"k": "meta", "agent": agent, "session": session, "cwd": cwd_tag(cwd), "ts": now_ms})
 
     if post and ctx_match and ledger:
-        shown = response.get("returnDisplay") if agent == "gemini" and isinstance(response, dict) else None
-        returned = text_bytes(response if shown is None else shown)  # Gemini wraps llmContent; returnDisplay is the server's text
+        returned = text_bytes(response)
         claimed = {e.get("claim") for e in read_events(ledger) if e.get("claim")}
-        rows = [r for r in official_rows(agent, session, ctx_match.group(1), returned, now_ms) if r[0] not in claimed]
-        rows = [r for r in rows if r[2]] or rows
+        call_id = str(payload.get("tool_use_id") or "") or None
+        rows = [r for r in official_rows(agent, session, call_id, ctx_match.group(1), returned, cwd) if r[0] not in claimed]
         entry: dict[str, Any] = {"k": "ctx", "t": ctx_match.group(1), "ts": now_ms, "r": returned}
-        if len(rows) == 1 and rows[0][1] > 0:
+        if len(rows) == 1:
             entry.update({"claim": rows[0][0], "s": rows[0][1]})
         append_event(ledger, entry)
 
-    out, status = run_official(agent, raw, str(payload.get("cwd") or "") or None)
+    out, status = run_official(agent, raw, cwd)
     if out is None:
         if ledger:
             append_event(ledger, {"k": "unavailable", "why": status, "ts": now_ms})
@@ -273,10 +346,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         raw = sys.stdin.buffer.read().decode("utf-8", "replace")
-        if enabled_for(args.agent):
-            out = handle(args.agent, args.event, raw)
-            if out:
-                sys.stdout.buffer.write((out + "\n").encode("utf-8"))
+        out = handle(args.agent, args.event, raw)
+        if out:
+            sys.stdout.buffer.write((out + "\n").encode("utf-8"))
     except Exception:  # noqa: BLE001 - a bridge problem must never block the agent
         pass
     return 0

@@ -30,7 +30,7 @@ NAME = "context-mode"
 
 
 def run(script, *args):
-    return subprocess.run([sys.executable, "-B", str(script), *args], capture_output=True, text=True, check=False)
+    return subprocess.run([sys.executable, "-B", str(script), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
 
 
 def seeded_home(td):
@@ -75,6 +75,10 @@ class TestRegistryContract(unittest.TestCase):
         hook_defs = json.loads((REPO_ROOT / "hooks" / "manifests" / "hooks.registry.json").read_text(encoding="utf-8"))["hooks"]
         self.assertTrue(any(h.get("opt_in") == NAME for h in hook_defs))
         for hdef in hook_defs:
+            if hdef.get("covers") == NAME:  # fail-closed guards that also judge this server's tools; always on
+                self.assertTrue(hdef["fail_closed"])
+                self.assertNotIn("opt_in", hdef)
+                continue
             if NAME in json.dumps(hdef):
                 self.assertEqual(hdef.get("opt_in"), NAME)
                 self.assertFalse(hdef["fail_closed"])
