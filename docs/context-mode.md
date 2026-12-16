@@ -25,7 +25,7 @@ python3 scripts/optional_mcp.py enable context-mode            # 1. 미리보기
 python3 scripts/optional_mcp.py enable context-mode --apply    # 2. 적용 (변경 파일 백업)
 python3 scripts/optional_mcp.py verify context-mode            # 3. 등록, 훅 연결, 중복 훅 부재, 실제 MCP 호출, 공식 훅 발동 확인
 python3 scripts/optional_mcp.py disable context-mode --apply   # 되돌리기 (하네스가 쓴 항목만 제거)
-python3 scripts/optional_mcp.py status                          # 에이전트별 켜짐, 설치 상태, 훅 연결, Codex 신뢰 여부
+python3 scripts/optional_mcp.py status                          # 에이전트별 켜짐, 설치 상태, 훅 연결, Codex 승인 기록 유무
 python3 scripts/optional_mcp.py stats                           # 이 세션의 누적, 이번 응답, 표식 이후 (--mark/--since 작업명, --session ID, --json)
 ```
 
@@ -74,15 +74,20 @@ python3 scripts/optional_mcp.py stats                           # 이 세션의 
 - 검증: 위험 명령과 모의 비밀 입력(실제 비밀 아님)은 `Bash`와 같이 막히고, 평범한 `echo`, `git status`, `grep`, 환경변수 참조는 `Bash`와 같이 통과합니다. Gemini에서 위험 명령은 기존 가드와 같은 `ask`로 판정되며, 비대화형 실행에서는 승인을 기다리며 멈춥니다.
 - 알려진 기존 한계: `risky_ops_guard`는 `git clean -fdx`처럼 `fd` 뒤에 다른 옵션이 붙으면 잡지 못하고, Claude `PowerShell` 도구는 가드 범위 밖입니다. 이번에 바꾸지 않았습니다.
 
-**Codex 신뢰 승인.** Codex는 훅마다 사용자가 승인한(`trusted_hash`) 것만 실행합니다. 새 훅(브리지 3개와 `ctx` 가드 1개)은 동기화한 뒤 Codex에서 한 번 승인해야 동작합니다. 하네스는 대신 승인하지 않으며 `status`와 `verify`가 승인이 필요한 항목을 알려 줍니다. 새 `ctx` 위험 명령 가드가 미승인이면 `verify`가 따로 경고합니다. 같은 그룹 안에 브리지 핸들러가 둘 이상 있는 중복도 `verify`가 보고합니다(그룹 단위가 아니라 핸들러 단위로 셉니다). 승인 전에는 명령이 평소처럼 실행되며, 승인 전의 Codex `ctx_execute`는 새 가드가 돌지 않으므로 `risky_ops` 검사를 받지 않습니다(`secret_guard`는 기존 `mcp__.*`로 계속 검사). 새 그룹이 기존 그룹 뒤에 붙으므로 기존 훅의 승인 기록은 유지됩니다.
+**Codex 훅 승인 확인.** MCP 도구가 정상 작동해도 Codex가 기록용 훅을 실행하지 않으면 세션 기록은 생기지 않습니다. 동기화 후 각 환경의 Codex에서 브리지 3개와 `ctx` 위험 명령 가드 1개의 명령과 승인 상태를 확인합니다. 하네스는 사용자를 대신해 승인하지 않습니다.
+
+- `status`와 `verify`는 등록 위치에 `trusted_hash`가 있는지 확인합니다. 같은 위치에 다른 훅이 등록되면 이전 승인 기록이 남아 있을 수 있습니다. 두 명령은 현재 해시와의 일치 여부를 판정하지 않습니다. `verify`는 같은 그룹에 브리지 핸들러가 중복 등록된 경우도 알려 줍니다.
+- 실제 상태는 해당 작업 폴더에서 Codex의 훅 목록(`hooks/list`의 `trustStatus`)으로 확인합니다. 아직 승인하지 않은 훅은 `untrusted`, 승인 후 정의가 바뀐 훅은 `modified`로 표시되며 두 경우 모두 실행되지 않습니다. 위험 명령 가드도 실행되지 않으면 `ctx_execute`와 `ctx_batch`에 이 가드의 검사가 적용되지 않습니다. 기존 `secret_guard`는 별도 훅입니다.
+- 승인 상태가 정상인데 기록이 없으면 실제 도구 이름과 훅의 `matcher`, 훅 입력의 `session_id`, `~/.agent-harness/context-mode/`의 해당 세션 파일을 순서대로 대조합니다. Codex 브리지는 `PreToolUse`에서 세션 기록을 만들 수 있고 `PostToolUse`에서 `mcp__context_mode__ctx_*` 호출을 기록합니다. `Stop`은 기존 기록에 응답 경계만 추가합니다. 첫 기록이 생기면 응답이 끝나기 전에도 조회할 수 있습니다. `stats --mark`는 기존 세션에만 표식을 추가합니다.
 
 **Gemini 훅 제한 시간.** Gemini CLI는 훅 `timeout`을 **밀리초**로 읽습니다. 이전 렌더링은 초 단위 값(예: 10)을 그대로 넣어서 Gemini의 모든 하네스 훅(`secret_guard`, `risky_ops_guard` 포함)이 `Hook timed out after 10ms`로 즉시 실패하고 통과했습니다. 이제 Gemini에는 `timeout_sec`을 밀리초로 바꿔 씁니다. 이 수정으로 Gemini의 기존 가드가 처음으로 실제 차단을 합니다.
 
 **통계.** 훅이 본 호출만 세어 `~/.agent-harness/context-mode/<agent>-<session>.jsonl`에 쌓습니다. `stats`는 응답이 끝나기를 기다리지 않고 이 기록을 **그 자리에서** 읽으므로 첫 응답 중에도 지금까지의 호출이 나옵니다. 기록에는 도구 이름, 바이트 수, 작업 폴더의 해시만 있고 명령, 경로, 프롬프트, 출력은 없습니다.
 
 ```bash
-python3 scripts/optional_mcp.py stats --mark <작업명>     # 작업 시작 표식
-python3 scripts/optional_mcp.py stats --since <작업명>    # 누적, 이번 응답, 표식 이후를 나눠 표시
+python3 scripts/optional_mcp.py stats --mark build-1 --report    # 작업 시작 표식
+python3 scripts/optional_mcp.py stats --since build-1 --report   # 일반 보고용 한 줄
+python3 scripts/optional_mcp.py stats --since build-1            # 진단용 상세 결과
 ```
 
 | 범위 | 의미 |
@@ -102,12 +107,15 @@ python3 scripts/optional_mcp.py stats --since <작업명>    # 누적, 이번 �
 
 확인한 사실(실제 CLI, 모의 모델): Claude와 Codex의 `ctx_execute`는 행의 세션 ID가 에이전트 세션과 같아 `57490 B → 235 B`로 측정되었고, Claude 행에는 `call_id`도 있었습니다. Gemini의 행은 서버 프로세스(`mcp:<id>`)로만 기록되어 세션과 연결할 방법이 없으므로 `측정 불가`입니다. 이전 판은 같은 `mcp:` 행 하나를 다른 세션의 호출마다 각각 세었고, 이를 제거했습니다.
 
-프로젝트 누적값(`ctx_stats`의 all-time)과 세션 값을 섞지 않습니다. 토큰은 추정하지 않으며 바이트만 기록합니다.
+**일반 채팅과 위임 결과**에는 작업 시작 시 `stats --mark <작업명> --report`로 표식을 남기고, 종료 시 `stats --since <작업명> --report`가 출력한 한 줄만 인용합니다. 작업마다 구별되는 이름을 씁니다. 표식 이후 절감량을 측정할 대상이 없거나 대상 중 일부라도 측정할 수 없으면 보고 문구가 나오지 않습니다. 세션을 식별할 수 없거나 기록·표식이 없을 때도 출력 없이 종료합니다(종료 코드 1). 출력이 없으면 통계 언급을 생략합니다. 프로젝트·세션 누적값이나 토큰 추정치로 대신하지 않습니다. 사용자가 원인 조사를 요청하면 `--report`를 빼고 상세 결과와 훅 실행 근거를 확인해 설명합니다.
 
 ## 쓰는 방법
 
 - 훅이 닿는 경로(큰 `Read`, `cat` 덤프, Claude와 Gemini의 큰 출력)는 자동으로 `ctx_*` 안내나 대체로 처리됩니다.
-- 훅이 닿지 않는 경로는 공통 지침(`instructions/base.md` 3절)과 위임 지침(6절)이 보완합니다. 일반 빌드·테스트·검색 출력이 길 때, 특히 Codex에서는 처음부터 `ctx_execute`를 쓰도록 안내합니다. 짧은 명령은 그대로 실행합니다.
+- 빌드·테스트·정적 분석처럼 오래 걸리는 작업은 기본 셸에서 실행합니다. 표준 출력과 오류를 같은 로그 파일에 저장하고 원래 명령의 종료 코드를 보존합니다. 짧은 명령은 그대로 실행합니다. 위임할 때도 같은 규칙을 전달합니다.
+- MCP 클라이언트가 서버의 실행 제한보다 먼저 응답 대기를 끝낼 수 있습니다. 실제로 정적 분석 도중 `tools/call`이 300초 만에 두 번 만료됐습니다. 서버 제한을 늘려도 클라이언트의 대기 시간은 바뀌지 않습니다. 시간 초과가 발생하면 기존 프로세스의 종료 여부와 로그를 확인한 뒤 재실행을 판단합니다.
+- 예를 들어 테스트를 실행하는 별도 셸에서 Bash는 `python3 -m unittest discover -s tests -v >test.log 2>&1; rc=$?; exit "$rc"`, PowerShell은 `& $py -m unittest discover -s tests -v *> test.log; $rc = $LASTEXITCODE; exit $rc`를 씁니다. `$py`는 설치된 Python 실행 파일 경로입니다. 로그 분석 명령이 테스트의 종료 코드를 덮어쓰지 않도록 실행과 분석을 분리합니다.
+- 저장한 로그나 코드에서 20줄을 넘게 읽거나 검색·분석·집계할 때는 Context Mode로 필요한 결과만 가져옵니다. 도구가 없거나 호출에 실패하면 일반 명령으로 진행합니다. 기존 훅이 명령을 차단하면 우회하지 않습니다.
 - 정확한 개수, 필터, 집계는 `ctx_execute`로 합니다. 검색은 순위 기반이라 전수 조회에 맞지 않습니다.
 - 어디를 봐야 할지 모르는 탐색에는 `ctx_index`+`ctx_search`가 맞습니다.
 - `ctx_execute`는 사용자 권한으로 코드를 실행합니다. 에이전트의 권한 확인을 끄지 않습니다. Codex에는 자동 승인(`default_tools_approval_mode`)을 넣지 않았습니다.

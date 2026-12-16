@@ -134,25 +134,39 @@ def hook_duplicates(home: pathlib.Path, agent: str) -> list[str]:
 CTX_GUARD_LABEL = "위험 명령 가드(ctx)"
 
 
-def codex_untrusted(home: pathlib.Path) -> list[str] | None:
-    """Hooks this feature adds to codex hooks.json (the bridge, and the risky-ops guard for ctx tools) without a
-    trusted_hash entry. Codex runs only trusted hooks, so an untrusted guard does not run. None: cannot tell."""
+def codex_trust_records(home: pathlib.Path) -> tuple[list[str], list[str]] | None:
+    """Separate absent and recorded hashes. A reused slot can point to a modified hook."""
     cfg, hooks_path = home / ".codex" / "config.toml", home / ".codex" / "hooks.json"
     try:
         trusted = sync._toml_load(cfg.read_text(encoding="utf-8"), cfg).get("hooks", {}).get("state", {}) if cfg.exists() else {}
         hooks = sync._read_json_safe(hooks_path).get("hooks", {})
     except (ValueError, OSError):
         return None
-    missing = []
+    missing, recorded = [], []
     for ev, snake in (("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use"), ("Stop", "stop")):
         for gi, group in enumerate(hooks.get(ev, [])):
             for hi, handler in enumerate(group.get("hooks", [])):
                 command = str(handler.get("command", ""))
                 label = snake if "context_mode_hook.py" in command else (
                     f"{snake}:{CTX_GUARD_LABEL}" if "risky_ops_guard.py" in command and "context_mode__ctx" in str(group.get("matcher", "")) else None)
-                if label and "trusted_hash" not in trusted.get(f"{hooks_path}:{snake}:{gi}:{hi}", {}):
-                    missing.append(label)
-    return missing
+                if label:
+                    state = trusted.get(f"{hooks_path}:{snake}:{gi}:{hi}", {})
+                    (recorded if state.get("trusted_hash") else missing).append(label)
+    return missing, recorded
+
+
+def show_codex_trust(home: pathlib.Path) -> None:
+    records = codex_trust_records(home)
+    if records is None:
+        print("  Codex 훅 승인 기록을 읽지 못했습니다. Codex에서 현재 상태를 확인하세요.")
+        return
+    missing, recorded = records
+    if missing:
+        print(f"  Codex 신뢰 승인 필요: {','.join(missing)} (승인 전에는 실행되지 않음)")
+        if any(CTX_GUARD_LABEL in label for label in missing):
+            print("  경고: 승인 전에는 Codex의 ctx_execute와 ctx_batch가 위험 명령 검사를 받지 않습니다.")
+    if recorded:
+        print(f"  Codex 승인 기록 있음: {','.join(recorded)} (현재 해시 일치 여부는 Codex에서 확인하세요. modified 상태에서는 실행되지 않습니다.)")
 
 
 class McpProbe:
@@ -280,7 +294,7 @@ def pick_ledger(ledgers: list[Any], session: str | None) -> tuple[Any, str]:
     hits = [item for item in ledgers if mine(item)]
     if len(hits) == 1:
         return hits[0], ""
-    return None, "일치하는 세션 기록이 없음 (훅이 기록하지 않았거나, 이 CLI가 세션 ID 환경변수를 주지 않음. --session <id>로 지정)" if not hits else "여러 세션 기록과 일치함 (--session을 더 길게 지정)"
+    return None, "일치하는 세션 기록이 없음 (해당 세션의 훅 실행 여부와 기록 경로 확인)" if not hits else "여러 세션 기록과 일치함 (--session을 더 길게 지정)"
 
 
 def describe(scope: str, events: list[dict[str, Any]]) -> list[str]:
@@ -303,6 +317,8 @@ def run_stats(args: argparse.Namespace) -> int:
     home = pathlib.Path(args.home).expanduser().resolve() if args.home else pathlib.Path.home()
     item, why = pick_ledger(load_ledgers(home), args.session)
     if item is None:
+        if args.report:
+            return 1
         print(f"측정 불가: {why}")
         if args.json:
             print(json.dumps({"measurable": False, "reason": why}, ensure_ascii=False))
@@ -310,7 +326,8 @@ def run_stats(args: argparse.Namespace) -> int:
     path, meta, events = item
     if args.mark:
         bridge.append_event(path, {"k": "mark", "label": args.mark, "ts": int(time.time() * 1000)})
-        print(f"표식 '{args.mark}' 기록 (이후 `stats --since {args.mark}`로 증분 확인)")
+        if not args.report:
+            print(f"표식 '{args.mark}' 기록 (이후 `stats --since {args.mark}`로 증분 확인)")
         return 0
     scopes: list[tuple[str, list[dict[str, Any]]]] = [("누적: 세션 전체", events)]
     current = bridge.since(events, "turn")
@@ -318,8 +335,16 @@ def run_stats(args: argparse.Namespace) -> int:
     if args.since:
         part = bridge.since(events, "mark", args.since)
         if part is None:
-            print(f"측정 불가: 표식 '{args.since}'이(가) 없음 (먼저 `stats --mark {args.since}`)")
+            if not args.report:
+                print(f"측정 불가: 표식 '{args.since}'이(가) 없음 (먼저 `stats --mark {args.since}`)")
             return 1
+        if args.report:
+            summary = bridge.summarize(part)
+            measured = summary["ctx_measured"]
+            if measured and measured["matched_calls"] and not measured["unmeasurable_calls"]:
+                print(f"표식 이후 Context Mode 작업 호출 {summary['ctx_calls']['work_calls']}회, "
+                      f"순 절감 {measured['net_bytes_kept_out']} B")
+            return 0
         scopes.append((f"표식 '{args.since}' 이후", part))
     if args.json:
         print(json.dumps({"agent": meta["agent"], "session": meta["session"], "scopes": {n: bridge.summarize(e) for n, e in scopes}}, ensure_ascii=False, indent=2))
@@ -359,10 +384,8 @@ def run_verify(args: argparse.Namespace) -> int:
         if dup := hook_duplicates(home, agent):
             print(f"  브리지 중복 {agent}: {','.join(dup)} (같은 이벤트에 2번 이상 연결됨)")
             problems.append(f"{agent} 브리지 훅 중복")
-    if "codex" in enabled and (untrusted := codex_untrusted(home)):
-        print(f"  Codex 신뢰 승인 필요: {','.join(untrusted)} (Codex에서 훅을 직접 승인하기 전에는 실행되지 않음)")
-        if any(CTX_GUARD_LABEL in u for u in untrusted):
-            print("  경고: 승인 전에는 Codex의 ctx_execute와 ctx_batch가 위험 명령 검사를 받지 않습니다.")
+    if "codex" in enabled:
+        show_codex_trust(home)
 
     runnable = []
     for agent in sorted(enabled):
@@ -416,8 +439,8 @@ def run_status(args: argparse.Namespace) -> int:
                 if agent in on:
                     missing = hook_wiring(home, agent)
                     print(f"    훅: {'연결됨' if not missing else '누락 ' + ','.join(missing)}" + (f" | 중복 {','.join(d)}" if (d := hook_duplicates(home, agent)) else ""))
-        if "codex" in on and (untrusted := codex_untrusted(home)):
-            print(f"  Codex 신뢰 승인 필요: {','.join(untrusted)}")
+        if "codex" in on:
+            show_codex_trust(home)
     return 0
 
 
@@ -433,6 +456,7 @@ def main() -> int:
             p.add_argument("--session", default=None, help="Agent session id (default: the id the CLI exports in its environment).")
             p.add_argument("--mark", default=None, help="Record a boundary label for this session (task start).")
             p.add_argument("--since", default=None, help="Also show only what happened after the boundary set with --mark.")
+            p.add_argument("--report", action="store_true", help="Set a silent --mark or print only a measured --since summary.")
             p.add_argument("--json", action="store_true")
         if cmd in ("status", "stats"):
             continue
@@ -445,6 +469,8 @@ def main() -> int:
             p.add_argument("--no-handshake", action="store_true", help="Skip the real MCP call.")
             p.add_argument("--timeout", type=float, default=90.0)
     args = parser.parse_args()
+    if args.cmd == "stats" and args.report and (args.json or bool(args.mark) == bool(args.since)):
+        parser.error("--report requires exactly one of --mark or --since and cannot be combined with --json")
     try:
         if args.cmd == "enable":
             return run_change(args, True)
@@ -456,6 +482,8 @@ def main() -> int:
             return run_stats(args)
         return run_status(args)
     except (ValueError, OSError) as exc:
+        if args.cmd == "stats" and args.report:
+            return 1
         print(f"[optional-mcp] {exc}", file=sys.stderr)
         return 1
 

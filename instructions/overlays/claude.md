@@ -5,4 +5,4 @@
 - 프로젝트 경로별 세부 규칙은 `.claude/rules/`를 우선 활용하고, 전역 `CLAUDE.md`에 프로젝트 지식을 누적하지 않는다.
 - GitLab 조회·트레이스 확인은 MCP 스키마 부담이 큰 경우 `glab` CLI와 `gitlab-mr-flow` 스킬을 우선 사용한다.
 - 0-예외 보안·위험 명령 규칙은 마크다운 권고에 의존하지 말고 설치된 `PreToolUse` / `Stop` 훅과 권한 경계로 강제한다.
-- Context Mode: 훅이 큰 `Read`를 막고 큰 `Bash` 출력을 줄여 주지만 `cat`은 사전에 막지 않는다. 로그 집계와 검색은 처음부터 `ctx_execute`로 한다.
+- 훅이 큰 `Read`를 막고 큰 `Bash` 출력을 줄여 주지만 `cat`은 사전에 막지 않는다. 장시간 작업은 기본 셸에서 실행하고 저장한 로그를 Context Mode로 분석한다.

@@ -505,14 +505,43 @@ class TestCtxMeasurement(unittest.TestCase):
 class TestStats(unittest.TestCase):
     def test_shared_instructions_tell_the_caller_how_to_set_the_task_scope(self):
         base = (REPO_ROOT / "instructions" / "base.md").read_text(encoding="utf-8")
-        self.assertIn("stats --mark <작업명>", base)
-        self.assertIn("stats --since <작업명>", base)
-        self.assertIn("측정 불가", base)
+        self.assertIn("stats --mark <작업명> --report", base)
+        self.assertIn("stats --since <작업명> --report", base)
+        self.assertIn("일반 채팅과 위임 결과에서 통계 언급을 생략", base)
+        self.assertIn("측정에 성공한 경우에만", base)
+        self.assertIn("원래 명령의 종료 코드", base)
+        for agent in ("claude", "codex", "gemini"):
+            overlay = (REPO_ROOT / "instructions" / "overlays" / f"{agent}.md").read_text(encoding="utf-8")
+            self.assertIn("기본 셸에서 실행하고 저장한 로그", overlay)
         with tempfile.TemporaryDirectory() as td:  # the documented flags exist and work together
             env = Env(td)
             post_ctx(env, "codex", "doc1", "execute", 10)
             self.assertEqual(env.stats("--mark", "작업", session_env="doc1").returncode, 0)
             self.assertIn("표식 '작업' 이후", env.stats("--since", "작업", session_env="doc1").stdout)
+
+    def test_report_is_silent_without_a_session_ledger_mark_or_complete_measurement(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = Env(td)
+            for session in (None, "missing"):
+                for flag in ("--mark", "--since"):
+                    proc = env.stats(flag, "job", "--report", session_env=session)
+                    self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (1, "", ""))
+            self.assertFalse(list((env.home / ".agent-harness" / NAME).glob("*.jsonl")))
+            post_ctx(env, "codex", "live", "execute", 10)
+            self.assertEqual(env.stats("--since", "job", "--report", session_env="live").stdout, "")
+            mark = env.stats("--mark", "job", "--report", session_env="live")
+            self.assertEqual((mark.returncode, mark.stdout), (0, ""))
+
+            def report():
+                return env.stats("--since", "job", "--report", session_env="live").stdout
+
+            self.assertEqual(report(), "")
+            make_db(env.home, [("live", "codex", "cmd", "ctx_execute", 5000, 254, None, str(env.work))])
+            post_ctx(env, "codex", "live", "execute", 254)
+            self.assertEqual(report(), "표식 이후 Context Mode 작업 호출 1회, 순 절감 4746 B\n")
+            post_ctx(env, "codex", "live", "execute", 30)
+            self.assertEqual(report(), "")
+            self.assertIn("측정 불가 1회", env.stats("--since", "job", session_env="live").stdout)
 
     def test_current_session_is_readable_before_the_first_response_ends(self):
         with tempfile.TemporaryDirectory() as td:
@@ -552,6 +581,10 @@ class TestStats(unittest.TestCase):
             for proc in (env.stats(), env.stats(session_env="not-recorded"), env.stats("--session", "t")):
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn("측정 불가", proc.stdout)
+            self.assertIn("세션 ID 환경변수", env.stats().stdout)
+            self.assertNotIn("세션 ID 환경변수", env.stats(session_env="not-recorded").stdout)
+            ambiguous = env.stats("--session", "t", "--since", "job", "--report")
+            self.assertEqual((ambiguous.returncode, ambiguous.stdout, ambiguous.stderr), (1, "", ""))
             self.assertIn("표식 'x'이(가) 없음", env.stats("--since", "x", session_env="t3").stdout)
             self.assertEqual(env.stats("--session", "t3").returncode, 0)
             post_ctx(env, "claude", "c9", "execute", 10)
@@ -769,7 +802,9 @@ class TestPinAndRendering(unittest.TestCase):
             hooks_json = home / ".codex" / "hooks.json"
             if optional_mcp.sync.tomllib is not None:
                 guard = f"pre_tool_use:{optional_mcp.CTX_GUARD_LABEL}"
-                self.assertEqual(sorted(optional_mcp.codex_untrusted(home)), sorted(["post_tool_use", "pre_tool_use", guard, "stop"]))
+                missing, recorded = optional_mcp.codex_trust_records(home)
+                self.assertCountEqual(missing, ["post_tool_use", "pre_tool_use", guard, "stop"])
+                self.assertEqual(recorded, [])
                 data = json.loads(hooks_json.read_text(encoding="utf-8"))["hooks"]
                 lines = {}
                 for ev, snake in (("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use"), ("Stop", "stop")):
@@ -779,14 +814,18 @@ class TestPinAndRendering(unittest.TestCase):
                         if key:
                             lines[key] = f"[hooks.state.'{hooks_json}:{snake}:{gi}:0']\ntrusted_hash = 'sha256:x'\n"
                 config = home / ".codex" / "config.toml"
-                config.write_text("".join(v for k, v in lines.items() if k != guard), encoding="utf-8")  # bridge trusted, the new guard is not
-                self.assertEqual(optional_mcp.codex_untrusted(home), [guard])
+                config.write_text("".join(v for k, v in lines.items() if k != guard), encoding="utf-8")
+                missing, recorded = optional_mcp.codex_trust_records(home)
+                self.assertEqual(missing, [guard])
+                self.assertCountEqual(recorded, ["pre_tool_use", "post_tool_use", "stop"])
                 state_file = home / ".agent-harness" / "state.json"
                 state_file.write_text(json.dumps({**json.loads(state_file.read_text(encoding="utf-8")), "optional_mcp": {NAME: {"agents": ["codex"]}}}), encoding="utf-8")
                 shown = subprocess.run([sys.executable, "-B", str(OPT), "status", "--home", td], capture_output=True, text=True, encoding="utf-8", check=False).stdout
                 self.assertIn("Codex 신뢰 승인 필요: " + guard, shown)
+                self.assertIn("Codex 승인 기록 있음: pre_tool_use,post_tool_use,stop", shown)
+                self.assertIn("modified", shown)
                 config.write_text("".join(lines.values()), encoding="utf-8")
-                self.assertEqual(optional_mcp.codex_untrusted(home), [])
+                self.assertEqual(optional_mcp.codex_trust_records(home)[0], [])
             claude = home / ".claude" / "settings.json"
             data = json.loads(claude.read_text(encoding="utf-8"))
             data["hooks"]["PreToolUse"].append({"hooks": [{"type": "command", "command": 'node "/x/context-mode/hook.mjs" --agent claude-code'}]})
