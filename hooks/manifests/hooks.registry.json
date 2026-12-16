@@ -37,11 +37,93 @@
       }
     },
     {
+      "id": "agent-harness-risky-ops-guard-ctx",
+      "script": "risky_ops_guard.py",
+      "covers": "context-mode",
+      "agents": [
+        "claude",
+        "codex",
+        "gemini"
+      ],
+      "phase": "pre_tool",
+      "fail_closed": true,
+      "timeout_sec": 10,
+      "matchers": {
+        "claude": "mcp__.*context-mode__ctx_(execute|batch)",
+        "codex": "mcp__.*context_mode__ctx_(execute|batch)",
+        "gemini": "mcp_context-mode_ctx_(execute|batch)"
+      }
+    },
+    {
+      "id": "agent-harness-secret-guard-ctx",
+      "script": "secret_guard.py",
+      "covers": "context-mode",
+      "agents": [
+        "gemini"
+      ],
+      "phase": "pre_tool",
+      "fail_closed": true,
+      "timeout_sec": 10,
+      "matchers": {
+        "gemini": "mcp_context-mode_ctx_.*"
+      }
+    },
+    {
       "id": "agent-harness-constraint-diff-gate",
       "script": "constraint_diff_gate.py",
       "phase": "stop",
       "fail_closed": false,
       "timeout_sec": 10,
+      "matchers": {}
+    },
+    {
+      "id": "agent-harness-context-mode-redirect",
+      "script": "context_mode_hook.py",
+      "opt_in": "context-mode",
+      "agents": [
+        "claude",
+        "codex",
+        "gemini"
+      ],
+      "fail_closed": false,
+      "timeout_sec": 6,
+      "phase": "pre_tool",
+      "matchers": {
+        "claude": "Bash|PowerShell|Read|Grep|WebFetch|mcp__context-mode__ctx_.*",
+        "codex": "Bash|mcp__context_mode__ctx_.*",
+        "gemini": "run_shell_command|read_file|grep_search|web_fetch|mcp_context-mode_ctx_.*"
+      }
+    },
+    {
+      "id": "agent-harness-context-mode-replace",
+      "script": "context_mode_hook.py",
+      "opt_in": "context-mode",
+      "agents": [
+        "claude",
+        "codex",
+        "gemini"
+      ],
+      "fail_closed": false,
+      "timeout_sec": 6,
+      "phase": "post_tool",
+      "matchers": {
+        "claude": "Bash|PowerShell|Read|Grep|WebFetch|mcp__context-mode__ctx_.*",
+        "codex": "mcp__context_mode__ctx_.*",
+        "gemini": "run_shell_command|read_file|grep_search|web_fetch|mcp_context-mode_ctx_.*"
+      }
+    },
+    {
+      "id": "agent-harness-context-mode-usage",
+      "script": "context_mode_hook.py",
+      "opt_in": "context-mode",
+      "agents": [
+        "claude",
+        "codex",
+        "gemini"
+      ],
+      "phase": "usage_stop",
+      "fail_closed": false,
+      "timeout_sec": 6,
       "matchers": {}
     }
   ]

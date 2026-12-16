@@ -226,6 +226,9 @@ def _hook_cmd(python_bin: str, script_path: pathlib.Path, agent: str, event: str
     return f'{py} -B "{script}" --agent {agent} --event {event}'
 
 
+ALL_HOOK_AGENTS = ("claude", "codex", "gemini", "antigravity")
+
+
 def _is_managed_hook_group(group: Any) -> bool:
     if not isinstance(group, dict):
         return False
@@ -247,9 +250,9 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
 
     # Claude (~/.claude/settings.json) & Codex (~/.codex/hooks.json) & Gemini (~/.gemini/settings.json)
     event_map = {
-        "claude": {"session_start": "SessionStart", "pre_tool": "PreToolUse", "stop": "Stop"},
-        "codex": {"session_start": "UserPromptSubmit", "pre_tool": "PreToolUse", "stop": "Stop"},
-        "gemini": {"session_start": "SessionStart", "pre_tool": "BeforeTool", "stop": "Stop"},
+        "claude": {"session_start": "SessionStart", "pre_tool": "PreToolUse", "post_tool": "PostToolUse", "stop": "Stop", "usage_stop": "Stop"},
+        "codex": {"session_start": "UserPromptSubmit", "pre_tool": "PreToolUse", "post_tool": "PostToolUse", "stop": "Stop", "usage_stop": "Stop"},
+        "gemini": {"session_start": "SessionStart", "pre_tool": "BeforeTool", "post_tool": "AfterTool", "stop": "Stop", "usage_stop": "SessionEnd"},
     }
     target_paths = {
         "claude": planner.home / ".claude" / "settings.json",
@@ -266,21 +269,25 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
         if not isinstance(hooks_obj, dict):
             hooks_obj = {}
 
+        phases_by_event: dict[str, set[str]] = {}
         for phase, ev_name in event_map[agent_name].items():
+            phases_by_event.setdefault(ev_name, set()).add(phase)
+        for ev_name, phases in phases_by_event.items():
             existing_list = hooks_obj.get(ev_name)
             if not isinstance(existing_list, list):
                 existing_list = []
             # Keep user's non-managed hooks intact, replace managed entries cleanly
             preserved = [g for g in existing_list if not _is_managed_hook_group(g)]
             for hdef in hook_defs:
-                if hdef["phase"] != phase:
+                if hdef["phase"] not in phases or agent_name not in hdef.get("agents", ALL_HOOK_AGENTS):
                     continue
                 script_path = hooks_dst / hdef["script"]
                 cmd = _hook_cmd(planner.python_bin, script_path, agent_name, ev_name)
+                timeout = hdef.get("timeout_sec", 10)
                 handler: dict[str, Any] = {
                     "type": "command",
                     "command": cmd,
-                    "timeout": hdef.get("timeout_sec", 10),
+                    "timeout": timeout * 1000 if agent_name == "gemini" else timeout,  # Gemini CLI counts milliseconds
                 }
                 if agent_name == "claude" and hdef.get("fail_closed"):
                     handler["onFailure"] = "block"
@@ -309,6 +316,8 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
             if k.startswith("agent-harness-"):
                 del ag_data[k]
         for hdef in hook_defs:
+            if "antigravity" not in hdef.get("agents", ALL_HOOK_AGENTS):
+                continue
             hid = hdef["id"]
             script_path = hooks_dst / hdef["script"]
             if hdef["phase"] == "session_start":

@@ -7,7 +7,7 @@ import argparse
 import re
 import sys
 
-from common import emit_allow, emit_block, extract_tool_info, read_payload
+from common import ctx_scripts, emit_allow, emit_block, extract_tool_info, read_payload
 
 # High-precision patterns (avoid false positives on env-var placeholders like ${TOKEN} or [REDACTED])
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -49,7 +49,10 @@ def main() -> int:
         # Fail-closed on malformed JSON payload for security guard
         return emit_block(args.agent, args.event, "secret-guard: malformed hook payload (fail-closed).")
 
-    tool_name, _, text = extract_tool_info(payload)
+    tool_name, tool_args, text = extract_tool_info(payload)
+    # Every argument is still scanned (extract_tool_info). ctx_execute code and ctx_batch commands are added verbatim,
+    # because the JSON form escapes quotes and hides patterns such as `api_key = '...'`.
+    text = "\n".join([text, *ctx_scripts(tool_name, tool_args)])
 
     # Ignore read-only file reads (reading files may encounter docs/tests about patterns)
     if tool_name.lower() in {"read", "read_file", "view_file", "grep", "glob", "list_dir"}:
