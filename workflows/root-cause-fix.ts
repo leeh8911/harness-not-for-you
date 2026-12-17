@@ -326,7 +326,7 @@ workflow(
     const auditor = analyzeWithAstra ? MODELS.claudeOpus : normalAstra.model;
     const readOnly = {
       project: payload.project, workspace: { type: "root" as const },
-      runtimeMode: "approval-required" as const, interactionMode: "plan" as const,
+      runtimeMode: "auto" as const, interactionMode: "plan" as const,
     };
     const symptom = `관측된 증상은 다음과 같습니다.\n${payload.symptom}\n` +
       (payload.logPaths?.length ? `참고 자료\n${payload.logPaths.join("\n")}\n` : "") +
