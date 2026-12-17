@@ -8,6 +8,59 @@ from scripts.workflow_metrics import metrics
 
 
 class TestMetrics(unittest.TestCase):
+    def test_depth_audit_rejections_and_diagnosis_only(self):
+        record = metrics({
+            "run": {"workflow": "root-cause-fix", "status": "completed",
+                    "result": {"status": "diagnosed", "diagnosisState": "confirmed",
+                               "verificationState": "not-run", "separateIssues": ["private"],
+                               "unresolvedInternalCause": None}},
+            "steps": [
+                {"kind": "agent", "name": "diagnose/gemini-4-neon/high", "result": {"state": "candidate"}},
+                {"kind": "agent", "name": "depth-audit/gpt-6.3-astra/medium",
+                 "result": {"verdict": "shallow", "gaps": [{"check": "private"}]}},
+                {"kind": "agent", "name": "experiment/claude-sonnet-5-5/high", "result": {"summary": "private"}},
+                {"kind": "agent", "name": "diagnose-1/gemini-4-neon/high", "result": {"state": "candidate"}},
+                {"kind": "agent", "name": "depth-audit-1/gpt-6.3-astra/medium",
+                 "result": {"verdict": "sufficient", "rationale": "private"}},
+            ],
+        })
+        self.assertNotIn("private", json.dumps(record))
+        self.assertEqual(record["agents"][0]["diagnosisState"], "candidate")
+        self.assertEqual(record["agents"][1]["gaps"], 1)
+        self.assertEqual(record["depthAuditsStarted"], 2)
+        self.assertEqual(record["shallowAudits"], 1)
+        self.assertEqual(record["experimentsStarted"], 1)
+        self.assertEqual(record["separateIssues"], 1)
+        self.assertEqual(record["outcome"], "diagnosed")
+        self.assertEqual(record["diagnosisState"], "confirmed")
+        self.assertEqual(record["verificationState"], "not-run")
+        self.assertFalse(record["unresolvedInternalCause"])
+
+    def test_recovery_does_not_imply_internal_diagnosis(self):
+        record = metrics({
+            "run": {"workflow": "root-cause-fix", "status": "completed",
+                    "result": {"status": "needs-followup", "diagnosisState": "inconclusive",
+                               "verificationState": "verified", "unresolvedInternalCause": {"nextCheck": "private"}}},
+            "steps": [{"kind": "agent", "name": "verify-fix", "result": {"livePathVerified": True}}],
+        })
+        self.assertNotIn("private", json.dumps(record))
+        self.assertTrue(record["unresolvedInternalCause"])
+        self.assertTrue(record["agents"][0]["livePathVerified"])
+        self.assertEqual(record["verificationState"], "verified")
+        self.assertEqual(record["diagnosisState"], "inconclusive")
+
+    def test_inconclusive_audit_and_unknown_values_are_safe(self):
+        record = metrics({
+            "run": {"workflow": "root-cause-fix", "status": "completed",
+                    "result": {"status": "needs-followup", "diagnosisState": "private", "verificationState": "private"}},
+            "steps": [{"kind": "agent", "name": "depth-audit", "result": {"verdict": verdict}}
+                      for verdict in ("inconclusive", "private")],
+        })
+        self.assertNotIn("private", json.dumps(record))
+        self.assertEqual(record["inconclusiveAudits"], 1)
+        self.assertEqual(record["shallowAudits"], 0)
+        self.assertIsNone(record["diagnosisState"])
+
     def test_safe_projection_of_steps_and_rework(self):
         private = "DO_NOT_EXPORT"
         times = {"startedAt": "2026-12-01T13:00:00+09:00", "endedAt": "2026-12-01T04:00:01.500Z"}
