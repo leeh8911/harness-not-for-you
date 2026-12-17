@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
@@ -28,7 +30,11 @@ function start(inputs = {}, workflow = "autonomous-dev") {
   })();
   agent.try = agent;
   const noop = function* () {};
-  const T3 = { workflow: (name, options, body) => { assert.equal(name, workflow); assert.equal(options.version, 3); entry = body; }, agent, ask: action, title: noop, tags: noop, stop: action };
+  const T3 = { workflow: (name, options, body) => {
+    assert.equal(name, workflow);
+    assert.equal(options.version, workflow === "root-cause-fix" ? 4 : 3);
+    entry = body;
+  }, agent, ask: action, title: noop, tags: noop, stop: action };
   const Effect = {
     fn: (generator) => generator,
     all: function* (effects) {
@@ -343,10 +349,10 @@ for (const astraEffort of ["low", "medium", "high", "xhigh", "max", "ultra", "pe
     const debug = start({ ...input, autoApproveFix: true }, "root-cause-fix");
     if (astraEffort === "persistent") assert.equal(debug.current.model, models.geminiNeon.model);
     else expectAstra(debug, astraEffort);
-    debug.send("diagnose", { value: { affectedFiles: [], needsUserApproval: true } });
+    confirmDiagnosis(debug, candidate({ needsUserApproval: true, approvalReason: "manual check" }));
     debug.send("fix-approval", reply("approve"));
     expectAstra(debug, bounded);
-    debug.send("apply-fix", { value: { changedFiles: [], verifyPassed: true } });
+    debug.send("apply-fix", { value: execution });
     assert.equal(debug.current.model, models.claudeOpus.model);
   });
 }
@@ -374,19 +380,18 @@ test("expensive planning does not leak into revisions, implementation or repair"
 test("log diagnosis stays with Neon even on a complex fix", () => {
   const run = start({ difficulty: "complex", logPaths: ["logs/trace"], autoApproveFix: true }, "root-cause-fix");
   assert.equal(run.current.model, models.geminiNeon.model);
-  run.send("diagnose", { value: { affectedFiles: [] } });
+  confirmDiagnosis(run);
   expectAstra(run, "high");
 });
 
 test("a straightforward fix retains Sonnet implementation and an independent Astra check", () => {
   const run = start({ difficulty: "standard", autoApproveFix: true }, "root-cause-fix");
   assert.equal(run.current.model, models.geminiNeon.model);
-  run.send("diagnose", { value: { affectedFiles: [] } });
+  confirmDiagnosis(run);
   assert.equal(run.current.model, models.claudeSonnet.model);
-  run.send("apply-fix", { value: { changedFiles: [], verifyPassed: false } });
+  run.send("apply-fix", { value: { ...execution, verifyPassed: false } });
   expectAstra(run, "medium");
-  run.send("verify-fix", { value: { passed: true, rootCauseAddressed: true,
-    unsupportedRestrictionsFound: [], findings: [] } });
+  run.send("verify-fix", { value: checked });
   assert.equal(run.current.status, "needs-followup");
 });
 
@@ -398,7 +403,277 @@ test("default review and debugging leave approvals intact", () => {
   assert.equal(review.current.name, "synthesize-cross-review");
   const debug = start({}, "root-cause-fix");
   assert.equal(debug.current.model, models.geminiNeon.model);
-  debug.send("diagnose", { value: { affectedFiles: [], needsUserApproval: false } });
+  confirmDiagnosis(debug);
   debug.send("fix-approval", null);
   assert.match(debug.current.name, /종료/);
+});
+
+const observation = { id: "trace", source: "trace:12", observation: "null at startup", kind: "observation", version: null };
+const step = {
+  id: "trigger", layer: "workspace_code", phase: "runtime", component: "loader", mechanism: "initialization skipped",
+  causedBy: [], evidenceIds: ["trace"], artifacts: [], upstream: null,
+};
+const candidate = (changes = {}) => ({
+  state: "candidate", symptomStepId: "trigger", steps: [step], evidence: [observation],
+  rejectedHypotheses: ["configuration matches"], affectedFiles: ["loader.ts"],
+  proposedMinimalFix: "initialize loader", liveVerificationPlan: "run CLI and observe startup",
+  needsUserApproval: false, approvalReason: null, gaps: [], separateIssues: [], unresolvedInternalCause: null,
+  ...changes,
+});
+const sufficient = { verdict: "sufficient", rationale: "trace matches", rootStepIds: ["trigger"], gaps: [], separateIssues: [] };
+const gap = { kind: "read-only", missing: "origin", check: "inspect caller" };
+const shallow = { ...sufficient, verdict: "shallow", gaps: [gap], rootStepIds: [] };
+const execution = {
+  changedFiles: ["loader.ts"], summary: "initialized loader", addressedStepIds: ["trigger"],
+  verifyCommand: "run CLI", verifyPassed: true, verifyOutputSnippet: "ready",
+  livePathPassed: true, livePathEvidence: "CLI reported ready",
+};
+const checked = { passed: true, rootCauseAddressed: true, livePathVerified: true, livePathEvidence: "CLI startup recorded",
+  unsupportedRestrictionsFound: [], findings: [], summary: "CLI recovered" };
+const debugRun = (input = {}) => start({ autoApproveFix: true, ...input }, "root-cause-fix");
+function confirmDiagnosis(run, diagnosis = candidate(), review = sufficient) {
+  const model = run.current.model;
+  run.send("diagnose", { value: diagnosis });
+  assert.notEqual(run.current.model, model);
+  assert.equal(run.current.options.interactionMode, "plan");
+  run.send("depth-audit", { value: review });
+}
+function finish(run, fix = execution, check = checked) {
+  run.send("apply-fix", { value: fix });
+  run.send("verify-fix", { value: check });
+  return run.current;
+}
+const artifact = stage => ({ stage, identity: "loader 1.0", evidenceIds: ["trace"] });
+const upstream = { search: "release history", fixedIn: null, testedIn: null };
+const dependency = { ...step, layer: "thirdparty_dependency", artifacts: [artifact("loaded")], upstream };
+const comparison = { ...observation, id: "trial", source: "isolated run", observation: "ready with 2.0", kind: "comparison", version: "2.0" };
+const claim = { version: "2.0", evidenceId: "trial" };
+
+test("v4 decodes the workflow and agent contracts with real Effect Schema", async t => {
+  // The same contract runs with an available Effect package or the desktop server's bundled namespace.
+  function contract(Schema, script, examples, assert, runInNewContext) {
+    let definition;
+    const T3 = { workflow: (_, options) => { definition = options; } };
+    const schemas = runInNewContext(script + "\n({ DiagnosisReport, DepthAudit, Experiment, FixExecution, IndependentCheck })",
+      { Schema, T3, Effect: { fn: f => f } });
+    const decode = Schema.decodeUnknownSync;
+    const payload = { project: "sample", symptom: "crash" };
+    decode(definition.payload)(payload);
+    decode(definition.payload)({ ...payload, mode: "diagnose-only" });
+    assert.throws(() => decode(definition.payload)({ ...payload, mode: "fix-only" }));
+    for (const [name, value] of Object.entries(examples.agents)) decode(schemas[name])(value);
+    const report = examples.agents.DiagnosisReport;
+    for (const invalid of [{}, { ...report, state: "confirmed" }, { ...report, steps: [{ ...report.steps[0], layer: "other" }] }]) {
+      assert.throws(() => decode(schemas.DiagnosisReport)(invalid));
+    }
+    for (const result of examples.results) decode(definition.returns)(result);
+  }
+  const normal = debugRun();
+  confirmDiagnosis(normal);
+  const only = debugRun({ mode: "diagnose-only" });
+  confirmDiagnosis(only);
+  const pending = debugRun();
+  pending.send("diagnose", { value: candidate({ state: "blocked", gaps: [gap] }) });
+  const examples = {
+    agents: { DiagnosisReport: candidate({ steps: [dependency] }), DepthAudit: shallow,
+      Experiment: { state: "completed", evidence: [comparison], summary: "compared" },
+      FixExecution: execution, IndependentCheck: checked },
+    results: [finish(normal), only.current, pending.current],
+  };
+  const script = stripTypeScriptTypes(source("root-cause-fix"));
+  const local = await import("effect/Schema").catch(error => {
+    if (error.code !== "ERR_MODULE_NOT_FOUND") throw error;
+  });
+  if (local?.Literals) return contract(local, script, examples, assert, runInNewContext);
+  const desktop = join(process.env.LOCALAPPDATA ?? "", "Programs", "t3code");
+  const exe = ["T3 Code (Nightly).exe", "T3 Code.exe"].map(name => join(desktop, name)).find(path => existsSync(path));
+  if (!exe) return t.skip("Requires Effect v4 or the T3 desktop runtime");
+  execFileSync(exe, ["-e", `
+    const fs = require("node:fs");
+    const dist = require("node:path").join(process.resourcesPath, "server.asar", "apps", "server", "dist");
+    const chunk = fs.readdirSync(dist).find(name => /^Schema-.*\\.mjs$/.test(name));
+    const Schema = Object.values(require(require("node:path").join(dist, chunk))).find(v => v?.Literals && v?.decodeUnknownSync);
+    const { script, examples } = JSON.parse(fs.readFileSync(0, "utf8"));
+    (${contract})(Schema, script, examples, require("node:assert/strict"), require("node:vm").runInNewContext);
+  `], { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, input: JSON.stringify({ script, examples }) });
+});
+
+test("a v3 payload still fixes and verifies after the independent depth audit", () => {
+  const run = debugRun();
+  assert.equal(run.current.options.interactionMode, "plan");
+  confirmDiagnosis(run);
+  const result = finish(run);
+  assert.equal(result.status, "fixed-and-verified");
+  assert.equal(result.diagnosisState, "confirmed");
+  assert.equal(result.verificationState, "verified");
+});
+
+for (const [label, changes] of Object.entries({
+  empty: { steps: [], evidence: [] },
+  whitespace: { steps: [{ ...step, mechanism: " \t " }] },
+  noProof: { evidence: [] },
+  missingArtifactProof: { steps: [{ ...dependency, artifacts: [{ ...artifact("loaded"), evidenceIds: ["none"] }] }] },
+  duplicateProof: { evidence: [observation, observation] },
+  missingCause: { steps: [{ ...step, causedBy: ["none"] }] },
+  cycle: { steps: [{ ...step, causedBy: ["other"] }, { ...step, id: "other", causedBy: ["trigger"] }] },
+  disconnected: { steps: [step, { ...step, id: "unrelated" }] },
+  declaredOnly: { steps: [{ ...dependency, artifacts: [artifact("declared")] }] },
+  installedOnly: { steps: [{ ...dependency, artifacts: [artifact("installed")] }] },
+  buildOnlyForRuntime: { steps: [{ ...dependency, artifacts: [artifact("build-input"), artifact("build-output")] }] },
+  buildWithoutOutput: { steps: [{ ...dependency, phase: "build", artifacts: [artifact("build-input")] }] },
+  missingUpstream: { steps: [{ ...dependency, upstream: null }] },
+  missingPatch: { steps: [{ ...dependency, upstream: { ...upstream, fixedIn: claim } }] },
+  mismatchedPatch: { steps: [{ ...dependency, upstream: { ...upstream, fixedIn: claim } }],
+    evidence: [observation, { ...comparison, kind: "upstream-fix", version: "2.1" }] },
+  testedOnly: { steps: [{ ...dependency, upstream: { ...upstream, fixedIn: claim } }], evidence: [observation, comparison] },
+  unresolvedGap: { gaps: [gap] },
+  inconclusive: { state: "inconclusive" },
+})) {
+  test(`a positive audit cannot override invalid diagnosis: ${label}`, () => {
+    const run = debugRun();
+    confirmDiagnosis(run, candidate(changes));
+    assert.equal(run.current.diagnosisState, "inconclusive");
+    assert.equal(run.current.status, "needs-followup");
+  });
+}
+
+test("diagnosis only preserves separate issues without approval or implementation", () => {
+  const run = debugRun({ mode: "diagnose-only", autoApproveFix: false });
+  confirmDiagnosis(run, candidate({ separateIssues: ["unrelated crash"] }), { ...sufficient, separateIssues: ["typo"] });
+  assert.equal(run.current.status, "diagnosed");
+  assert.equal(run.current.verificationState, "not-run");
+  assert.deepEqual([...run.current.separateIssues], ["unrelated crash", "typo"]);
+});
+
+test("every external layer requires approval, including a build-time dependency", () => {
+  for (const layer of ["vendor_code", "thirdparty_dependency", "binary_init_or_build", "os_kernel_or_driver", "external_io_or_sensor"]) {
+    const run = debugRun();
+    confirmDiagnosis(run, candidate({ steps: [{ ...dependency, layer, phase: "build",
+      artifacts: [artifact("build-input"), artifact("build-output")] }] }));
+    assert.equal(run.current.name, "fix-approval");
+  }
+});
+
+test("a private binary can recover while its internal mechanism stays open", () => {
+  const run = debugRun();
+  const unresolved = { stepId: "trigger", accessLimit: "closed source", nextCheck: "request vendor analysis" };
+  confirmDiagnosis(run, candidate({ steps: [{ ...dependency, layer: "vendor_code", upstream: { ...upstream, testedIn: claim } }],
+    evidence: [observation, comparison], unresolvedInternalCause: unresolved }));
+  run.send("fix-approval", reply("approve"));
+  const result = finish(run, execution, { ...checked, rootCauseAddressed: false });
+  assert.equal(result.verificationState, "verified");
+  assert.equal(result.diagnosisState, "inconclusive");
+  assert.equal(result.status, "needs-followup");
+  assert.deepEqual(result.unresolvedInternalCause, unresolved);
+});
+
+test("a verified upstream fix and the version tested locally may differ", () => {
+  const run = debugRun();
+  const patch = { id: "patch", source: "release notes", kind: "upstream-fix", version: "1.9", observation: "loader fix shipped" };
+  confirmDiagnosis(run, candidate({
+    steps: [{ ...dependency, upstream: { ...upstream, fixedIn: { version: "1.9", evidenceId: "patch" }, testedIn: claim } }],
+    evidence: [observation, patch, comparison],
+  }));
+  run.send("fix-approval", reply("approve"));
+  assert.equal(finish(run).status, "fixed-and-verified");
+});
+
+test("access limits and an inconclusive audit preserve the next check without starting a fix", () => {
+  for (const verdict of ["blocked", "inconclusive"]) {
+    const run = debugRun();
+    confirmDiagnosis(run, candidate(), { ...shallow, verdict });
+    assert.equal(run.current.diagnosisState, verdict);
+    assert.equal(run.current.gaps[0].check, gap.check);
+    assert.equal(run.current.verificationState, "not-run");
+  }
+});
+
+test("a shallow audit requests a specific check and stops on renumbered evidence", () => {
+  const run = debugRun();
+  confirmDiagnosis(run, candidate(), shallow);
+  assert.match(run.current.options.brief, /inspect caller/);
+  run.send("diagnose-1", { value: candidate({ evidence: [{ ...observation, id: "renamed" }],
+    steps: [{ ...step, evidenceIds: ["renamed"] }] }) });
+  assert.equal(run.current.diagnosisState, "inconclusive");
+  assert.equal(run.current.gaps[0].check, "inspect caller");
+});
+
+test("unreferenced observations cannot keep a shallow investigation running", () => {
+  const run = debugRun();
+  confirmDiagnosis(run, candidate(), shallow);
+  run.send("diagnose-1", { value: candidate({ evidence: [observation, comparison] }) });
+  assert.equal(run.current.diagnosisState, "inconclusive");
+});
+
+test("a shared cause is valid in a DAG and must be fixed before the upper layer", () => {
+  const diagnosis = candidate({ symptomStepId: "visible", steps: [
+    { ...step, id: "visible", causedBy: ["left", "right"] }, { ...step, id: "left", causedBy: ["trigger"] },
+    { ...step, id: "right", causedBy: ["trigger"] }, step,
+  ] });
+  for (const [addressedStepIds, status] of [[["trigger", "visible"], "fixed-and-verified"], [["visible", "trigger"], "needs-followup"]]) {
+    const run = debugRun();
+    confirmDiagnosis(run, diagnosis);
+    assert.equal(finish(run, { ...execution, addressedStepIds }).status, status);
+  }
+});
+
+test("audit must identify every deepest cause and supply actionable gaps for a retry", () => {
+  for (const review of [{ ...sufficient, rootStepIds: ["missing"] }, { ...sufficient, gaps: [gap] },
+    { ...shallow, gaps: [] }, { ...shallow, gaps: [{ ...gap, check: " " }] }, { ...sufficient, rationale: " " }]) {
+    const run = debugRun();
+    confirmDiagnosis(run, candidate(), review);
+    assert.equal(run.current.diagnosisState, "inconclusive");
+  }
+});
+
+const needsTrial = { ...shallow, gaps: [{ ...gap, kind: "isolated-experiment" }] };
+test("only approved experiments run in a worktree, followed by fresh diagnosis and audit", () => {
+  const run = debugRun();
+  confirmDiagnosis(run, candidate({ separateIssues: ["other defect"] }), needsTrial);
+  run.send("experiment-approval", reply("approve"));
+  assert.equal(run.current.options.workspace.type, "worktree");
+  assert.equal(run.current.options.workspace.baseRef, "HEAD");
+  run.send("experiment", { value: { state: "completed", evidence: [comparison], summary: "comparison" } });
+  assert.match(run.current.options.brief, /ready with 2.0/);
+  assert.equal(run.current.options.workspace.type, "root");
+  run.send("diagnose-1", { value: candidate({ steps: [{ ...step, causedBy: ["deeper"] },
+    { ...step, id: "deeper", mechanism: "wrong call order", evidenceIds: ["trial"] }], evidence: [observation, comparison] }) });
+  run.send("depth-audit-1", { value: { ...sufficient, rootStepIds: ["deeper"] } });
+  assert.match(run.current.options.brief, /wrong call order/);
+  assert.doesNotMatch(run.current.options.brief, /other defect/);
+  const result = finish(run);
+  assert.equal(result.status, "needs-followup");
+  assert.deepEqual([...result.separateIssues], ["other defect"]);
+});
+
+test("withdrawn or declined experiment approval never launches an experiment", () => {
+  for (const answer of [null, reply("stop")]) {
+    const run = debugRun();
+    confirmDiagnosis(run, candidate(), needsTrial);
+    run.send("experiment-approval", answer);
+    assert.equal(run.current.diagnosisState, "blocked");
+    assert.equal(run.current.verificationState, "not-run");
+  }
+});
+
+test("a trial that cannot isolate or only repeats existing evidence ends the investigation", () => {
+  for (const state of ["blocked", "completed"]) {
+    const run = debugRun();
+    confirmDiagnosis(run, candidate(), needsTrial);
+    run.send("experiment-approval", reply("approve"));
+    run.send("experiment", { value: { state, evidence: [observation], summary: "nothing new" } });
+    assert.equal(run.current.diagnosisState, state === "blocked" ? "blocked" : "inconclusive");
+    assert.equal(run.current.verificationState, "not-run");
+  }
+});
+
+test("command success cannot replace evidence on the requested live path", () => {
+  for (const [fix, check] of [[{ livePathPassed: false }, {}], [{ livePathEvidence: " " }, {}],
+    [{}, { livePathVerified: false }], [{}, { livePathEvidence: "" }]]) {
+    const run = debugRun();
+    confirmDiagnosis(run);
+    const result = finish(run, { ...execution, ...fix }, { ...checked, ...check });
+    assert.equal(result.status, "needs-followup");
+    assert.equal(result.verificationState, "unverified");
+  }
 });

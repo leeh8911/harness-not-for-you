@@ -22,7 +22,7 @@ STAGES = (
     "triage", "interview-turn", "save-confirmed-intent", "plan", "design-review",
     "reconcile-gap", "preserve-intent", "apply-deferred", "incorporate-gap", "revise-plan",
     "tdd-red", "tdd-green-fallback", "tdd-green", "tdd-refactor", "fix-red", "fix-green",
-    "diagnose", "apply-fix", "verify-fix", "verify", "review", "synthesize",
+    "diagnose", "depth-audit", "experiment", "apply-fix", "verify-fix", "verify", "review", "synthesize",
 )
 
 
@@ -60,17 +60,21 @@ def agent_metrics(step):
         count = result.get(key)
         if type(count) in (int, float) and math.isfinite(count):
             row[key] = count
-    for key in ("passed", "unitTestsPassed", "verifyPassed", "rootCauseAddressed"):
+    for key in ("passed", "unitTestsPassed", "verifyPassed", "rootCauseAddressed", "livePathPassed", "livePathVerified"):
         if isinstance(result.get(key), bool):
             row[key] = result[key]
     for key in ("findings", "scenariosMissingOrFailed", "criticalRisks", "missingGaps",
-                "unsupportedRestrictions", "unsupportedRestrictionsFound", "disagreements"):
+                "unsupportedRestrictions", "unsupportedRestrictionsFound", "disagreements", "gaps", "separateIssues"):
         if isinstance(result.get(key), list):
             row[key] = len(result[key])
     if stage == "verify" and isinstance(result.get("findings"), list):
         row["blockers"] = sum(isinstance(f, dict) and f.get("severity") == "blocker" for f in result["findings"])
     if stage == "review":
         row["verdict"] = allowed(result.get("verdict"), {"approve", "approve-with-changes", "revise", "reject"})
+    if stage == "depth-audit":
+        row["verdict"] = allowed(result.get("verdict"), {"sufficient", "shallow", "blocked", "inconclusive"})
+    if stage == "diagnose":
+        row["diagnosisState"] = allowed(result.get("state"), {"candidate", "blocked", "inconclusive"})
     return row
 
 
@@ -79,17 +83,31 @@ def metrics(report):
     result = run.get("result")
     outcome = result.get("status") if isinstance(result, dict) else None
     agents = [agent_metrics(step) for step in report["steps"] if step["kind"] == "agent"]
-    return {
+    record = {
         "workflow": allowed(run["workflow"], WORKFLOWS),
         "profile": [tag for tag in run.get("tags", []) if allowed(tag, PROFILE)],
         "state": allowed(run["status"], STATES),
         "outcome": allowed(outcome, {"verified", "accepted-with-findings", "intent-confirmed",
-                                     "fixed-and-verified", "needs-followup"}),
+                                     "fixed-and-verified", "needs-followup", "diagnosed"}),
         "elapsedMs": elapsed_ms(run),
         "fixRoundsStarted": sum(a["stage"] == "fix-green" for a in agents),
         "fallbacksStarted": sum(a["stage"] == "tdd-green-fallback" for a in agents),
         "agents": agents,
     }
+    if record["workflow"] == "root-cause-fix":
+        result = result if isinstance(result, dict) else {}
+        record["diagnosisState"] = allowed(result.get("diagnosisState"), {"confirmed", "blocked", "inconclusive"})
+        record["verificationState"] = allowed(result.get("verificationState"), {"not-run", "verified", "unverified"})
+        audits = [a for a in agents if a["stage"] == "depth-audit"]
+        record["depthAuditsStarted"] = len(audits)
+        record["shallowAudits"] = sum(a.get("verdict") == "shallow" for a in audits)
+        record["inconclusiveAudits"] = sum(a.get("verdict") == "inconclusive" for a in audits)
+        record["experimentsStarted"] = sum(a["stage"] == "experiment" for a in agents)
+        if isinstance(result.get("separateIssues"), list):
+            record["separateIssues"] = len(result["separateIssues"])
+        if "unresolvedInternalCause" in result:
+            record["unresolvedInternalCause"] = isinstance(result["unresolvedInternalCause"], dict)
+    return record
 
 
 if __name__ == "__main__":
