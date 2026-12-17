@@ -433,13 +433,17 @@ const checked = { passed: true, rootCauseAddressed: true, livePathVerified: true
 const debugRun = (input = {}) => start({ autoApproveFix: true, ...input }, "root-cause-fix");
 function confirmDiagnosis(run, diagnosis = candidate(), review = sufficient) {
   const model = run.current.model;
+  assert.equal(run.current.options.runtimeMode, "auto");
   run.send("diagnose", { value: diagnosis });
   assert.notEqual(run.current.model, model);
   assert.equal(run.current.options.interactionMode, "plan");
+  assert.equal(run.current.options.runtimeMode, "auto");
   run.send("depth-audit", { value: review });
 }
 function finish(run, fix = execution, check = checked) {
   run.send("apply-fix", { value: fix });
+  assert.equal(run.current.options.interactionMode, "plan");
+  assert.equal(run.current.options.runtimeMode, "auto");
   run.send("verify-fix", { value: check });
   return run.current;
 }
@@ -501,6 +505,7 @@ test("v4 decodes the workflow and agent contracts with real Effect Schema", asyn
 test("a v3 payload still fixes and verifies after the independent depth audit", () => {
   const run = debugRun();
   assert.equal(run.current.options.interactionMode, "plan");
+  assert.equal(run.current.options.runtimeMode, "auto");
   confirmDiagnosis(run);
   const result = finish(run);
   assert.equal(result.status, "fixed-and-verified");
