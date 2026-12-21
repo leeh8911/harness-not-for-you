@@ -76,7 +76,9 @@ Every phase executes `testCommand` and records real pass/fail counts.
 
 ### Stage 3 — Independent Cross-Verification (read-only, non-overlapping provider)
 **Hard Rule**: Never let the GREEN implementer verify its own code.
-- 매 회차마다 현재 GREEN 담당자의 제공자를 제외하고 과거 GREEN 시도에도 참여하지 않은 계열을 우선한다. 조건이 같으면 Astra, Neon, Opus 순이다. 일반 위험은 한 명, 고위험은 두 명을 새 스레드에 배정한다. 각자 `testCommand`를 실행하고 시나리오와 단위·좌표·시간 기준을 확인한다.
+- 매 회차마다 현재 GREEN 담당자의 제공자를 제외하고 과거 GREEN 시도에도 참여하지 않은 계열을 우선한다. 조건이 같으면 Astra, Neon, Opus 순이다. 일반 위험은 한 명, 고위험은 두 명을 새 스레드에 배정한다.
+- 검증자에게는 사용자 요구사항과 확정 답변(질문의 번호별 선택지 포함), 사용자가 지정한 `offlineCheck`·`completionCriteria`, `testCommand`, 변경 파일 경로만 전달한다. 설계 요약·아키텍처 결정·가정·계획 단계의 시나리오와 완료 기준, 구현자의 요약과 통과 보고는 전달하지 않는다.
+- 검증자는 `git diff`를 직접 읽고 `testCommand`와 관련 빌드·정적 검사를 실행한 뒤, 요구사항에서 시나리오를 스스로 도출해 엣지 케이스·회귀·누락을 반증하듯 찾는다. 단위·좌표·시간 기준도 확인한다.
 
 ### Stage 4 — TDD Fix Loop (2 rounds by default)
 검증에서 실패나 차단 결함이 나오면 Sonnet이 회귀 테스트를 먼저 작성한다. 첫 수정은 직전 GREEN 담당자가 수행하며 두 번째 수정부터 Opus가 맡는다. 테스트를 약화하지 말고 매번 검증자를 다시 선정한다. 기본 수정 횟수는 2회다. 미해결 항목은 사용자에게 알리고, 지적을 안고 수락한 결과와 검증 통과를 구분한다. 기존 실행 기록에서 대체 구현과 검증 후 재작업을 구분해 집계한다.
