@@ -476,10 +476,17 @@ workflow(
       ...readOnly, model: verifier,
       title: `3. 독립 교차 검증 · ${complex ? "Claude Opus 5.5" : astra.label}`,
       timeout: "25 minutes", returns: IndependentCheck,
+      // Blind brief: the implementer's success report and the planned fix are withheld.
       brief: (!complex ? effortBrief(payload) : "") + symptom +
-        "읽기 전용으로 변경과 근거를 독립 검증하세요. 실사용 경로의 복구를 직접 대조하고 근거를 기록하세요. " +
+        (payload.offlineCheck ? `사용자가 지정한 오프라인 검사는 ${payload.offlineCheck}입니다.\n` : "") +
+        (payload.completionCriteria ? `사용자가 지정한 완료 조건은 ${payload.completionCriteria}입니다.\n` : "") +
+        "읽기 전용으로 독립 검증하세요. 수정이 틀렸다고 가정하고 반증을 찾으세요. " +
+        "`git status`와 `git diff HEAD`로 실제 변경분을 직접 읽고, 새 파일은 직접 여세요. 변경 파일 목록은 참고용입니다. " +
+        "저장소의 관련 테스트·검증 명령을 직접 실행하고 실사용 경로에서 증상이 사라졌는지 직접 확인해 관측 근거를 기록하세요. " +
+        "실행하거나 관측하지 못한 검사는 통과로 간주하지 말고 findings에 이유를 적으세요. " +
         "최초 유발 지점부터 수정했는지, 증상만 억제했는지, 근거 없는 제약이나 회귀가 있는지 확인하세요. " +
-        "내부 원인이 미해결이면 rootCauseAddressed는 false로 두세요.\n" + scope + "\n" + JSON.stringify(fix.value),
+        "내부 원인이 미해결이면 rootCauseAddressed는 false로 두세요.\n" +
+        JSON.stringify({ rootSteps, unresolved, changedFiles: fix.value.changedFiles }),
     });
     return {
       ...result, changedFiles: [...fix.value.changedFiles],

@@ -760,6 +760,8 @@ const runDevelopmentPass = Effect.fn(
     };
 
     let accumulatedAnswers = "";
+    // What the user decided, for the blind verifier. A bare answer such as "1: keep" needs its question.
+    const userDecisions: Array<string> = [];
     // Thread continuations inherit effort. Reissue small revisions with the approved context.
     const revisionModel = elevatedPlan ? selectAstra(difficulty, true).model : planModel;
     const revisionTarget = elevatedPlan
@@ -845,6 +847,18 @@ const runDevelopmentPass = Effect.fn(
       }
 
       if (clarification.value.choice === "proceed-with-defaults") {
+        userDecisions.push(
+          "사용자가 권장안으로 진행하도록 위임한 질문:\n" +
+            activeQuestions.map((q) => {
+              // `recommended` may carry the designer's reasoning, or reject the option it mentions,
+              // so it names a choice only when it is that alternative and nothing else.
+              const norm = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+              const rec = norm(q.recommended ?? "");
+              const choice = q.alternatives.find((a) => norm(a) === rec)
+                ?? `기본값 위임 (선택지: ${q.alternatives.join(" / ") || "없음"})`;
+              return `- ${q.question} -> ${choice}`;
+            }).join("\n"),
+        );
         for (const q of activeQuestions) {
           deferredUncertainties.push(
             `[${q.id}] ${q.question} -> 사용자 위임(권장안 적용: ${q.recommended ?? "기본 관례"})`,
@@ -865,6 +879,13 @@ const runDevelopmentPass = Effect.fn(
 
       const userAnswerText = clarification.value.reason ?? "";
       accumulatedAnswers += (accumulatedAnswers ? "\n" : "") + userAnswerText;
+      userDecisions.push(
+        "설계 전 질문과 사용자 답변:\n" +
+          // Numbered options keep replies such as "1: 2" readable.
+          activeQuestions.map((q, i) => `${i + 1}. ${q.question}\n` +
+            `   선택지: ${q.alternatives.map((a, j) => `(${j + 1}) ${a}`).join(" / ")}`).join("\n") +
+          `\n답변: ${userAnswerText}`,
+      );
 
       const updated = yield* agent(route(stepKey(`incorporate-gap-answers-${gapRound + 1}`), revisionModel), {
         ...revisionTarget,
@@ -941,6 +962,7 @@ const runDevelopmentPass = Effect.fn(
         if (decision.value.choice === "reopen-interview") {
           return { status: "reopen-intent" as const, requirements, reopening: decision.value.reason! };
         }
+        if (decision.value.reason) userDecisions.push(`계획 승인 단계의 사용자 수정 요청:\n${decision.value.reason}`);
         const feedback = decision.value.reason ?? "설계와 검증 시나리오를 더 구체화해 주세요.";
         const revised = yield* agent(route(stepKey(`revise-plan-${rev + 1}`), revisionModel), {
           ...revisionTarget,
@@ -1195,15 +1217,14 @@ const runDevelopmentPass = Effect.fn(
     for (let round = 0; round <= maxFixRounds; round++) {
       roundsUsed = round + 1;
 
+      // Blind brief: no design narrative, planned scenarios or implementer reports,
+      // so the verifier judges the real diff against what the user asked for.
       const verifyBriefBase =
         `요구사항:\n${requirements}\n` +
-        (accumulatedAnswers ? `\n사용자 명확화 답변:\n${accumulatedAnswers}\n` : "") +
-        `${assumptionsBlock}\n` +
-        `작업 프로파일: riskLevel=${riskLevel}, scope=${scope}\n` +
-        `확정 설계 요약:\n${plan.summary}\n${plan.architectureDecisions}\n\n` +
-        `완료 기준(Definition of Done):\n${plan.definitionOfDone.map((d) => `- ${d}`).join("\n")}\n\n` +
-        `검증 시나리오:\n${scenarioText}\n\n` +
-        `테스트 실행 명령어: \`${testCommand}\`\n` +
+        (userDecisions.length > 0 ? `\n사용자 확정 답변:\n${userDecisions.join("\n\n")}\n` : "") +
+        (payload.offlineCheck ? `\n사용자가 지정한 오프라인 검사: ${payload.offlineCheck}\n` : "") +
+        (payload.completionCriteria ? `\n사용자가 지정한 완료 조건: ${payload.completionCriteria}\n` : "") +
+        `\n테스트 실행 명령어: \`${testCommand}\`\n` +
         `관련 테스트 파일: ${latestTestFiles.join(", ")}\n` +
         `관련 변경 파일: ${latestChangedFiles.join(", ")}\n\n` +
         `**중요: 읽기 전용 검증입니다. 저장소의 어떤 파일도 수정하지 마세요.**`;
@@ -1225,14 +1246,16 @@ const runDevelopmentPass = Effect.fn(
           timeout: "45 minutes",
           returns: VerificationReport,
           brief:
-            `당신은 독립 검증자(${rev.label})입니다. 구현과 테스트를 설계·정확성·안전 경계 기준으로 검증하세요.\n\n` +
+            `당신은 독립 검증자(${rev.label})입니다. 이 구현이 틀렸다고 가정하고 반증을 찾으세요.\n\n` +
             `${verifyBriefBase}\n\n` +
-            `1. \`${testCommand}\`를 직접 실행해 전체 단위 테스트 통과 여부를 확인하세요.\n` +
-            `2. 모든 시나리오가 실제 코드와 테스트 단언문에 반영되었는지, 추론한 가정이 요구사항에 섞였는지 대조하세요.\n` +
+            `1. \`git status\`와 \`git diff HEAD\`로 실제 변경분을 직접 읽으세요. 새 파일은 직접 열고, 차이가 없으면 최근 커밋을 확인하세요. 위 파일 목록은 참고용이며 검토 범위를 제한하지 않습니다.\n` +
+            `2. \`${testCommand}\`와 저장소의 관련 빌드·정적 검사를 직접 실행하세요.\n` +
+            `3. 요구사항에서 검증 시나리오를 스스로 도출해 깨질 만한 엣지 케이스, 기존 동작의 회귀, 누락된 요구, 요구에 없는 제약을 찾으세요.\n` +
             (index === 0
-              ? `3. 좌표계와 단위, 타임스탬프 지연·역전, 경계조건, 예외 처리, 기존 동작의 회귀를 집중 점검하세요.\n`
-              : `3. 무의미한 단언문, 과도한 모킹, 검출하지 못하는 고장, 다중 파일 정합성, 숨은 부작용을 집중 점검하세요.\n`) +
-            `4. reviewer는 "${rev.label}"로 반환하세요.`,
+              ? `4. 좌표계와 단위, 타임스탬프 지연·역전, 경계조건, 예외 처리를 집중 점검하세요.\n`
+              : `4. 무의미한 단언문, 과도한 모킹, 검출하지 못하는 고장, 다중 파일 정합성, 숨은 부작용을 집중 점검하세요.\n`) +
+            `5. scenariosVerified와 scenariosMissingOrFailed에는 직접 도출한 시나리오를 짧은 문장으로 적고, findings의 scenarioId는 null로 두세요.\n` +
+            `6. reviewer는 "${rev.label}"로 반환하세요.`,
         })
       ), { concurrency: 2 });
       latestReports = reports.map(r => r.value);

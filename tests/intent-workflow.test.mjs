@@ -682,3 +682,110 @@ test("command success cannot replace evidence on the requested live path", () =>
     assert.equal(result.verificationState, "unverified");
   }
 });
+
+test("delegated implementation is followed by a blind cross-provider check", () => {
+  const instructions = readFileSync(new URL("../instructions/base.md", import.meta.url), "utf8");
+  assert.match(instructions, /별도 요청이 없어도.*다른 계열.*독립 검증.*delegate_task/);
+  assert.match(instructions, /블라인드.*원본 요구사항.*git diff.*명령.*통과 주장.*설계 해설.*가린다/);
+});
+
+test("the verifier gets requirements and user decisions, not the design or implementer narrative", () => {
+  const run = develop({ autoApprovePlan: false }, { simpleTuningOrCleanup: true });
+  const designed = { ...plan, value: { ...plan.value,
+    summary: "SECRET summary", architectureDecisions: "SECRET architecture",
+    assumptions: ["SECRET assumption"], definitionOfDone: ["SECRET done"],
+    verificationScenarios: [{ id: "S1", title: "SECRET scenario", category: "unit",
+      preconditions: "p", action: "a", expectedOutcome: "e" }],
+  } };
+  run.send("plan-sol", designed);
+  run.send("design-review-claude-0", audit([{ ...question, question: "Keep the old column?",
+    alternatives: ["keep column", "drop column"], recommended: "SECRET recommended",
+    tradeoff: "SECRET tradeoff", revisesIntent: false }]));
+  run.send("resolve-gaps-0", reply("answer", "1: 2"));
+  run.send("incorporate-gap-answers-1", designed);
+  run.send("approve-plan-0", reply("revise", "also cover empty input"));
+  run.send("revise-plan-1", designed);
+  run.send("approve-plan-1", reply("approve"));
+  const report = { ...phase, value: { ...phase.value, summary: "SECRET report",
+    testOutputSnippet: "SECRET output", testFiles: ["a.test.ts"], changedFiles: ["a.ts"] } };
+  run.send("tdd-red", report);
+  run.send("tdd-green", { outcome: "done", ...report });
+  run.send("tdd-refactor", report);
+
+  assert.equal(run.current.name, "verify-astra-0");
+  const { brief } = run.current.options;
+  for (const expected of ["original request", "original context", "Keep the old column?",
+    "(1) keep column / (2) drop column", "답변: 1: 2", "also cover empty input", "run-tests", "a.test.ts", "a.ts", "git diff HEAD"]) {
+    assert.ok(brief.includes(expected), expected);
+  }
+  assert.doesNotMatch(brief, /SECRET/);
+});
+
+test("the fix verifier never sees the implementer's success report or planned fix", () => {
+  const run = debugRun({ logPaths: ["logs/trace"], verifyCommand: "run CLI" });
+  confirmDiagnosis(run);
+  run.send("apply-fix", { value: { ...execution, summary: "SECRET summary",
+    verifyOutputSnippet: "SECRET output", livePathEvidence: "SECRET evidence" } });
+
+  assert.equal(run.current.name, "verify-fix");
+  const { brief } = run.current.options;
+  for (const expected of ["example", "logs/trace", "run CLI", "initialization skipped", "loader.ts", "git diff HEAD"]) {
+    assert.ok(brief.includes(expected), expected);
+  }
+  assert.doesNotMatch(brief, /SECRET|verifyPassed|livePathPassed|initialize loader|run CLI and observe startup/);
+});
+
+for (const extra of [{ astraEffort: "persistent" }, {}]) {
+  const label = extra.astraEffort ?? "default effort";
+  test(`the user's offline check and completion criteria reach both verifiers (${label})`, () => {
+    const input = { ...approved, ...extra };
+
+    const run = develop(input);
+    run.send("plan-astra", plan);
+    run.send("design-review-claude-0", audit([]));
+    run.send("tdd-red-claude", phase);
+    run.send("tdd-green-astra", { outcome: "done", ...phase });
+    run.send("tdd-refactor-claude", phase);
+    assert.equal(run.current.name, "verify-neon-0");
+    assert.match(run.current.options.brief, /replay rosbag/);
+    assert.match(run.current.options.brief, /all assertions pass/);
+
+    const debug = debugRun(input);
+    confirmDiagnosis(debug);
+    debug.send("apply-fix", { value: execution });
+    assert.equal(debug.current.name, "verify-fix");
+    assert.match(debug.current.options.brief, /replay rosbag/);
+    assert.match(debug.current.options.brief, /all assertions pass/);
+  });
+}
+
+test("delegated defaults reach the verifier as bare options, without the designer's reasoning", () => {
+  const run = develop({}, { simpleTuningOrCleanup: true });
+  const gap = (id, recommended) => ({ ...question, id, question: `${id}?`, revisesIntent: false,
+    alternatives: [`${id} keep`, `${id} keep all`, `${id} drop`], recommended, tradeoff: "SECRET tradeoff" });
+  run.send("plan-sol", plan);
+  run.send("design-review-claude-0", audit([
+    gap("exact", "exact keep is unsafe. Use the last option instead."),
+    gap("same", "same keep all"),
+    gap("spacing", "  Spacing   KEEP "),
+    gap("explained", "explained keep all because SECRET reason"),
+    gap("separated", "separated keep: SECRET reason"),
+    gap("paraphrased", "SECRET free-form advice"),
+    gap("none", null),
+  ]));
+  run.send("resolve-gaps-0", reply("proceed-with-defaults"));
+  run.send("apply-deferred-gaps-0", plan);
+  run.send("tdd-red", phase);
+  run.send("tdd-green", { outcome: "done", ...phase });
+  run.send("tdd-refactor", phase);
+
+  assert.equal(run.current.name, "verify-astra-0");
+  const { brief } = run.current.options;
+  assert.match(brief, /same\? -> same keep all\n/);
+  assert.match(brief, /spacing\? -> spacing keep\n/);
+  for (const id of ["exact", "explained", "separated", "paraphrased", "none"]) {
+    assert.ok(brief.includes(`${id}? -> 기본값 위임 (선택지: ${id} keep / ${id} keep all / ${id} drop)`), id);
+  }
+  assert.doesNotMatch(brief, /is unsafe/);
+  assert.doesNotMatch(brief, /SECRET/);
+});
