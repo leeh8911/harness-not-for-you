@@ -1291,14 +1291,17 @@ const runDevelopmentPass = Effect.fn(
       history.push(...latest);
       verificationRounds++;
       yield* requireSuccess(yield* inspect("verify-" + round, undefined, "readonly"));
-      const blocking = latest.flatMap(r => r.findings).filter(f => severity[f.severity] >= severity[gate]);
+      const blockingByReviewer = latest.map(r => r.findings.filter(f => severity[f.severity] >= severity[gate]));
+      const blocking = blockingByReviewer.flat();
       // Only the regression author sees earlier disputes. Keep the original ID
       // when a new report describes the same defect differently.
       const behaviorItems = [
-        ...latest.flatMap(r => (r.scenariosFailed ?? []).map(s => ({ source: "scenario", issue: `실패 시나리오: ${s}` }))),
-        ...blocking.filter(f => f.category === "behavior").map(f => ({
-          source: "finding", issue: `${f.location}: ${f.description} -> ${f.suggestedFix}`,
-        })),
+        ...latest.flatMap((r, i) => (r.scenariosFailed ?? []).map(s => ({
+          reviewer: reviewers[i].key, source: "scenario", issue: `실패 시나리오: ${s}`,
+        }))),
+        ...blockingByReviewer.flatMap((findings, i) => findings.filter(f => f.category === "behavior").map(f => ({
+          reviewer: reviewers[i].key, source: "finding", issue: `${f.location}: ${f.description} -> ${f.suggestedFix}`,
+        }))),
       ].map((item, i) => ({ id: `B${round + 1}-${i + 1}`, ...item }));
       const behavior = behaviorItems.length > 0;
       const unreproduced = disputes();
@@ -1351,7 +1354,8 @@ const runDevelopmentPass = Effect.fn(
         const regressionBrief = behavior ?
           `최소한의 회귀 테스트로 동작 결함의 재현 여부를 확인하세요. 이번 항목: ${JSON.stringify(behaviorItems)}\n` +
           `기존 미재현 항목: ${JSON.stringify(unreproduced.map(({ id, issue }) => ({ id, issue })))}\n` +
-          `이번 회차의 실패 시나리오와 동작 지적이 같은 원인으로 같은 동작에 실패한 경우에만 하나로 묶으세요. 대표 id의 duplicateIds에 중복된 상대 항목 ID를 적고 별도 행은 만들지 마세요. ` +
+          `같은 회차에 같은 원인과 동작을 보고한 항목만 묶으세요. 검증자가 달라도 같은 결함이면 묶을 수 있고, 한 묶음에는 검증자별로 실패 시나리오와 동작 지적을 각각 한 건까지 포함할 수 있습니다. ` +
+          `대표 id의 duplicateIds에 중복 항목 ID를 모두 적고 별도 행은 만들지 마세요. ` +
           `결함마다 regressions에 대표 id를 적고 같은 결함의 이전 ID를 previousId에 넣으세요. 기존 목록과 ID는 evidence에 옮기지 마세요. 위치·표현·보고 형식이 달라도 공개 동작과 원인으로 대조하고 불확실하면 previousId는 null로 두세요. ` +
           `재현한 항목만 failureLine에 해당 단언 실패를 특정하는 고유한 로그 한 줄 전체를 복사하고 testOutputSnippet에도 포함하세요. 미재현은 빈 문자열로 기록하세요.` : "";
         const regression = yield* agent(route(`fix-red-sonnet-${fixes}`, MODELS.claudeSonnet),
@@ -1370,18 +1374,21 @@ const runDevelopmentPass = Effect.fn(
             new Set(earlier).size !== earlier.length || earlier.some(id => !pendingBehavior.has(id))) {
           return yield* stop("회귀 테스트와 동작 결함의 ID 연결이 잘못되어 중단합니다.");
         }
-        // A scenario and its duplicate finding share a single proof and pending ID.
-        // An ID can belong to only one group, never also to a separate claim.
+        // Use the assigned reviewer's key, not the name supplied in the report.
+        // Each group may contain one scenario and one finding per reviewer.
         for (const link of links) {
           const primary = groups.get(link.id)!;
+          const members = [primary];
           for (const id of link.duplicateIds ?? []) {
             const duplicate = groups.get(id);
-            if (!duplicate || byId.has(id) || primary.source === duplicate.source) {
+            if (!duplicate || byId.has(id) || members.some(member =>
+              member.reviewer === duplicate.reviewer && member.source === duplicate.source)) {
               return yield* stop("실패 시나리오와 동작 지적의 중복 ID 연결이 잘못되어 중단합니다.");
             }
-            primary.issue += "\n" + duplicate.issue;
+            members.push(duplicate);
             groups.delete(id);
           }
+          primary.issue = members.map(member => member.issue).join("\n");
         }
         const confirmed: string[] = [];
         for (const item of groups.values()) {

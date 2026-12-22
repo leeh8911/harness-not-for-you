@@ -278,7 +278,7 @@ test("high-risk work excludes GREEN and REFACTOR providers through two rounds of
   assert.equal(run.current.status, "verified");
 });
 
-test("failed Astra GREEN hands off to Opus and selects two non-Claude reviewers", () => {
+function reviewAfterAstraFallback() {
   const run = develop({ riskLevel: "high-risk", planner: "claudeOpus", designReview: "both",
     observations: { "tdd-green": { changedFiles: [] } } });
   run.send("plan-opus", plan);
@@ -287,6 +287,11 @@ test("failed Astra GREEN hands off to Opus and selects two non-Claude reviewers"
   run.send("tdd-green-astra", { outcome: "failed", reason: "error" });
   run.send("tdd-green-fallback-opus", phase);
   run.send("tdd-refactor-claude", phase);
+  return run;
+}
+
+test("failed Astra GREEN hands off to Opus and selects two non-Claude reviewers", () => {
+  const run = reviewAfterAstraFallback();
   run.send("verify-neon-0", verification());
   run.send("verify-astra-0", verification());
   assert.equal(run.current.status, "verified");
@@ -1327,6 +1332,61 @@ function duplicateReport() {
   Object.assign(report.value.findings[0], { description: "total is wrong", location: "src/a.ts:42" });
   return report;
 }
+
+function duplicateReviewerReports(extraFinding = false) {
+  const run = reviewAfterAstraFallback();
+  // Both reports use the same self-reported reviewer name.
+  const report = (scenario, description) => findings("behavior", "major", {
+    passed: false, scenariosFailed: [scenario], scenariosMissingOrFailed: [scenario],
+    findings: [{ category: "behavior", severity: "major", description, location: "src/a.ts:42" }],
+  });
+  const neon = report("wrong total", "wrong total");
+  const astra = report("total wrong", "total is wrong");
+  if (extraFinding) astra.value.findings.push({ category: "behavior", severity: "major", description: "wrong tax" });
+  run.send("verify-neon-0", neon);
+  run.send("verify-astra-0", astra);
+  return run;
+}
+
+test("one RED line covers explicitly grouped duplicate reports from both independent reviewers", () => {
+  for (const extra of [false, true]) {
+    const run = duplicateReviewerReports(extra);
+    const group = { ...regression("B1-1"), duplicateIds: ["B1-2", "B1-3", "B1-4"] };
+    run.send("fix-red-sonnet-1", phaseWith({ regressions: [group] }));
+    assert.equal(run.current.name, "fix-green-1");
+    assert.doesNotMatch(run.current.options.brief, /wrong tax/);
+    run.send("fix-green-1", phase);
+    run.send("verify-neon-1", verification());
+    run.send("verify-astra-1", verification());
+    if (extra) {
+      assert.equal(run.current.name, "verification-unresolved");
+      assert.equal(run.current.options.data.unreproduced.length, 1);
+      assert.match(run.current.options.data.unreproduced[0].issue, /wrong tax/);
+    } else {
+      assert.equal(run.current.status, "verified");
+      assert.equal(run.current.fixes, 1);
+    }
+  }
+});
+
+test("two independent findings can share a single explicit group without scenario entries", () => {
+  const run = reviewAfterAstraFallback();
+  run.send("verify-neon-0", findings("behavior"));
+  run.send("verify-astra-0", findings("behavior"));
+  run.send("fix-red-sonnet-1", phaseWith({ regressions: [{ ...regression("B1-1"), duplicateIds: ["B1-2"] }] }));
+  run.send("fix-green-1", phase);
+  run.send("verify-neon-1", verification());
+  run.send("verify-astra-1", verification());
+  assert.equal(run.current.status, "verified");
+});
+
+test("a group cannot hide two findings from the same reviewer behind another reviewer's scenario", () => {
+  const run = duplicateReviewerReports(true);
+  run.send("fix-red-sonnet-1", phaseWith({ regressions: [
+    { ...regression("B1-1"), duplicateIds: ["B1-4", "B1-5"] },
+  ] }));
+  assert.match(run.current.name, /중단/);
+});
 
 test("an explicitly grouped scenario and finding share one failure and retain the previous ID", () => {
   for (const late of [false, true]) {
