@@ -1031,11 +1031,18 @@ test("a command discrepancy is unresolved verification, not a regression", () =>
 
 test("missing coverage and duplicate cases can be corrected with passing tests only", () => {
   for (const type of ["missing", "duplicate"]) {
-    const run = verifyRun({ observations: { "fix-green-1": { changedFiles: ["test.py"], testFiles: ["test.py"] } } });
+    const run = verifyRun({ observations: {
+      "fix-red-1": { exitCode: 0, failure: null },
+      "fix-green-1": { changedFiles: ["test.py"], testFiles: ["test.py"] },
+    } });
     const report = type === "missing" ? verification(false) : findings("test_quality");
     if (type === "missing") report.value.scenariosMissingOrFailed.push("empty input");
     run.send("verify-astra-0", report);
-    run.send("fix-green-1", phaseWith({ passedTests: type === "missing" ? 3 : 1, evidence: "same assertions in table" }));
+    if (type === "missing") {
+      run.send("fix-red-sonnet-1", phaseWith({ passedTests: 3, failedTests: 0, redKind: "already_satisfied" }));
+    } else {
+      run.send("fix-green-1", phaseWith({ passedTests: 1, evidence: "same assertions in table" }));
+    }
     run.send("verify-astra-1", verification());
     assert.equal(run.current.status, "verified");
   }
@@ -1050,4 +1057,70 @@ test("baseline failures and unplanned production edits cannot become RED", () =>
   } });
   edited.send("tdd-red", phaseWith({ declarationFiles: ["a.ts"] }));
   assert.match(edited.current.name, /scope/);
+});
+
+test("an interrupted GREEN with partial, uncompilable code gets exactly one fallback", () => {
+  const broken = { failure: "build", changedFiles: ["source.cpp"], exitCode: 1 };
+  const run = redRun({ observations: { "tdd-green": broken, "tdd-green-fallback": broken } });
+  run.send("tdd-red", phase);
+  run.send("tdd-green", { outcome: "failed", reason: "timeout" });
+  run.send("tdd-green-fallback", phaseWith({ cause: "implementation", passedTests: 0, failedTests: 0 }));
+  assert.match(run.current.name, /fallback.*중단/);
+});
+
+test("CMake test registration at either RED does not lock the entire shared build file", () => {
+  const registration = { changedFiles: ["CMakeLists.txt", "test.cpp"], testFiles: ["test.cpp"],
+    registrationFiles: ["CMakeLists.txt"] };
+  const run = verifyRun({ observations: { "tdd-red": registration, "fix-red-1": registration,
+    "tdd-green": { changedFiles: ["CMakeLists.txt"] } } });
+  run.send("verify-astra-0", findings("behavior"));
+  run.send("fix-red-sonnet-1", phase);
+  run.send("fix-green-1", phase);
+  run.send("verify-astra-1", verification());
+  assert.equal(run.current.status, "verified");
+  assert.equal(run.current.testFiles.includes("CMakeLists.txt"), false);
+});
+
+test("failed coverage becomes RED within the same fix round", () => {
+  const run = verifyRun();
+  const gap = verification(false);
+  gap.value.scenariosMissingOrFailed.push("empty input");
+  run.send("verify-astra-0", gap);
+  run.send("fix-red-sonnet-1", phase);
+  run.send("fix-green-1", phase);
+  run.send("verify-astra-1", verification());
+  assert.equal(run.current.fixes, 1);
+});
+
+test("unreproduced behavior requires a user decision, not a spurious code edit", () => {
+  const run = verifyRun({ observations: { "fix-red-1": { failure: null, exitCode: 0 } } });
+  run.send("verify-astra-0", findings("behavior"));
+  run.send("fix-red-sonnet-1", phaseWith({ redKind: "already_satisfied", failedTests: 0, passedTests: 3 }));
+  run.send("verification-unresolved", reply("accept"));
+  assert.equal(run.current.status, "accepted-with-findings");
+  assert.equal(run.current.roundsUsed, 1);
+});
+
+test("command formatting never prevents a demonstrated blocker from being repaired", () => {
+  for (const command of ["run-tests ", "run-tests && lint"]) {
+    const run = verifyRun();
+    run.send("verify-astra-0", findings("behavior", "blocker", { testCommand: command }));
+    assert.equal(run.current.name, "fix-red-sonnet-1");
+  }
+  const run = verifyRun();
+  run.send("verify-astra-0", findings("test_quality", "minor", { testCommand: "  run-tests " }));
+  assert.equal(run.current.status, "verified");
+});
+
+test("test consolidation requires an actual surviving changed test and an explanation", () => {
+  for (const kept of [false, true]) {
+    const files = kept ? ["a.test.ts", "b.test.ts"] : ["a.test.ts"];
+    const run = verifyRun({ observations: { "fix-green-1": {
+      deletedTest: true, deletedTestFiles: ["a.test.ts"], changedFiles: files, testFiles: files,
+    } } });
+    run.send("verify-astra-0", findings("test_quality"));
+    run.send("fix-green-1", phaseWith({ passedTests: 1, evidence: "moved both cases to b.test.ts" }));
+    if (kept) assert.equal(run.current.name, "verify-astra-1");
+    else assert.match(run.current.name, /scope/);
+  }
 });

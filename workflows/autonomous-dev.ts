@@ -230,6 +230,8 @@ const Evidence = Schema.Struct({
   declarationFiles: Schema.optional(Schema.Array(Schema.String)),
   removedAssertion: Schema.Boolean,
   deletedTest: Schema.Boolean,
+  deletedTestFiles: Schema.optional(Schema.Array(Schema.String)),
+  registrationFiles: Schema.optional(Schema.Array(Schema.String)),
   addedSkip: Schema.Boolean,
   staticMode: Schema.optional(Schema.String),
   staticStatus: Schema.optional(Schema.String),
@@ -456,7 +458,7 @@ async function capture(request: object) {
   const state = JSON.parse(await readFile(join(homedir(), ".agent-harness", "state.json"), "utf8"));
   return new Promise<Receipt>((resolve, reject) => {
     const child = spawn(state.python_bin, [join(state.repo_dir, "scripts", "tdd_evidence.py")],
-      { windowsHide: true, env: { ...process.env, PYTHONUTF8: "1" } });
+      { windowsHide: true });
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", s => stdout += s);
     child.stderr.setEncoding("utf8").on("data", s => stderr += s);
@@ -634,7 +636,7 @@ const runDevelopmentPass = Effect.fn(
       `1. 아키텍처·인터페이스 결정사항\n` +
       `2. 구체적이고 재현 가능한 검증 시나리오 (unit, integration, edge-case, safety)\n` +
       `3. 현재 유스케이스에 충분한 최소 테스트와 근거를 unitTestStrategy에 기록하세요. 기존 테스트를 재사용하고 여러 시나리오를 묶으세요. 개수를 늘리거나 일대일 대응을 강제하지 마세요. tddUnits에 RED 케이스와 구현 대상, refactorGoals를 적으세요.\n` +
-      `4. 최종 testCommand는 Windows에서는 cmd.exe, POSIX에서는 /bin/sh로 Git 루트에서 수정 전부터 실행할 수 있어야 합니다. 새 API의 최소 선언이 필요하면 해당 경로를 targetFiles에 명시하세요. 완료 기준(definitionOfDone)도 적으세요.`;
+      `4. 최종 testCommand는 Windows에서는 cmd.exe, POSIX에서는 /bin/sh로 Git 루트에서 수정 전부터 실행할 수 있어야 합니다. 공유 CMakeLists.txt의 테스트 등록은 testFiles와 분리하세요. 새 API의 최소 선언이 필요하면 해당 경로를 targetFiles에 명시하세요. 완료 기준(definitionOfDone)도 적으세요.`;
 
     let plan: FinalPlanValue;
     let planThread: unknown;
@@ -1055,7 +1057,7 @@ const runDevelopmentPass = Effect.fn(
     // Stage 2. One journaled observation per attempt, including failed attempts.
     const gate = payload.verificationGate ?? "major";
     const receipts: Receipt[] = [];
-    const tests = new Set<string>(plan.tddUnits.flatMap(u => u.testFiles));
+    const tests = new Set<string>(plan.tddUnits.flatMap(u => u.testFiles).filter(p => !/(^|[/\\])CMakeLists\.txt$/i.test(p)));
     const changed = new Set<string>();
     const authors = new Set<string>();
     const history: VerificationReportValue[] = [];
@@ -1063,6 +1065,7 @@ const runDevelopmentPass = Effect.fn(
     let lastCount = 0;
     let firstVerificationPassed = false;
     let fixes = 0;
+    let verificationRounds = 0;
     let recovery = "none";
     let fallback = false;
     let routingSummary = designRouteLabel;
@@ -1112,24 +1115,28 @@ const runDevelopmentPass = Effect.fn(
         : [];
       const build = failure === "build";
       const correctingTests = !red && (scope === "tests" || scope === "both");
-      if (r.addedSkip || r.deletedTest || (scope === "code" && r.testFiles.length) ||
-          (scope === "tests" && r.changedFiles.some(p => !r.testFiles.includes(p) && !declarations.includes(p))) ||
+      const merging = stage.startsWith("fix-green-") && correctingTests && r.deletedTestFiles?.length &&
+        r.testFiles.some(p => !r.deletedTestFiles?.includes(p)) && phase?.evidence.trim();
+      const registrations = r.registrationFiles ?? [];
+      if (r.addedSkip || (r.deletedTest && !merging) ||
+          (scope === "code" && (r.testFiles.length || registrations.length)) ||
+          (scope === "tests" && r.changedFiles.some(p => !r.testFiles.includes(p) && !registrations.includes(p) && !declarations.includes(p))) ||
           (scope === "readonly" && r.changedFiles.length)) failure = "scope";
       else if (failure === "mutated" || failure === "environment" || failure === "empty") { /* not a regression */ }
+      else if (agentFailed && (!build || r.changedFiles.length)) failure = "agent";
       else if (build && (red || !phase || !r.changedFiles.length || !phase.evidence.trim() ||
           !(phase.cause === "implementation" || (refactor && phase.cause === "coupled_test")))) {
         failure = "build";
       }
-      else if (agentFailed) failure = "agent";
       else if (phase) {
-        if (phase.phase !== expectedPhase || phase.testCommand !== testCommand ||
+        if (phase.phase !== expectedPhase || phase.testCommand.trim() !== testCommand.trim() ||
             !Number.isInteger(phase.failedTests) || !Number.isInteger(phase.passedTests) ||
             phase.failedTests < 0 || phase.passedTests < 0 ||
             (!build && (!total || (total < lastCount && !correctingTests)))) failure = "report";
         else if (red) {
           const expected = !["environment", "unknown"].includes(phase.cause) && phase.redKind === "expected" && phase.failedTests > 0 && (stage === "tdd-red" || r.testFiles.length > 0) &&
             failure === "expected" && phase.expectedFailure.trim() && phase.testOutputSnippet.includes(phase.expectedFailure);
-          const existing = stage.startsWith("tdd-") && ["characterization", "already_satisfied"].includes(phase.redKind) &&
+          const existing = (stage === "tdd-red" || r.testFiles.length > 0) && ["characterization", "already_satisfied"].includes(phase.redKind) &&
             passed && !phase.failedTests && phase.cause === "none";
           failure = phase.evidence.trim() && (expected || existing) ? null : "red";
         } else if (!passed || phase.failedTests || phase.cause !== "none") {
@@ -1165,7 +1172,7 @@ const runDevelopmentPass = Effect.fn(
     const redModel = neon ? MODELS.geminiNeon : MODELS.claudeSonnet;
     let greenModel = simpleDev ? redModel : implementation.model;
     authors.add(redModel.instanceId);
-    const redRules = `phase=red. 실제 유스케이스에 필요한 최소 테스트만 작성하고 기존 테스트를 재사용하세요. 프로덕션 코드는 바꾸지 마세요. ` +
+    const redRules = `phase=red. 실제 유스케이스에 필요한 최소 테스트만 작성하고 기존 테스트를 재사용하세요. 공유 CMakeLists.txt에는 필요한 테스트 등록(ament_add_gtest, add_test 등)만 추가할 수 있습니다. 프로덕션 코드는 바꾸지 마세요. ` +
       `의도한 단언 실패만 redKind=expected로 기록하고 expectedFailure에 실패 원인을 특정하는 실제 로그 한 줄을 넣으세요. 환경·컴파일 오류는 RED가 아닙니다.`;
     const red = yield* agent(route(simpleDev ? "tdd-red" : "tdd-red-claude", redModel),
       phaseOptions("TDD RED", redModel, redRules + " 신규 API가 없어서 빌드나 import가 불가능하면 targetFiles 안에서만 빈 선언 또는 미구현 스텁을 허용합니다. 동작 구현은 금지합니다. 실제 경로를 declarationFiles에, 필요성과 변경 내용을 evidence에 기록하고 단언 실패까지 확인하세요. 특성화(characterization)나 이미 충족한 경우(already_satisfied)는 기존 동작과 검증 근거를 적으세요."));
@@ -1221,7 +1228,7 @@ const runDevelopmentPass = Effect.fn(
       { key: "opus", label: "Claude Opus 5.5", model: MODELS.claudeOpus },
     ];
     const result = (status: "verified" | "accepted-with-findings") => ({
-      status, riskLevel, scope, specClarity, routingSummary, roundsUsed: fixes + 1,
+      status, riskLevel, scope, specClarity, routingSummary, roundsUsed: verificationRounds,
       planSummary: plan.summary, assumptions: [...plan.assumptions], deferredUncertainties,
       outOfScopeFollowUps: [...plan.outOfScopeFollowUps], testCommand,
       testFiles: [...tests], changedFiles: [...changed],
@@ -1237,7 +1244,7 @@ const runDevelopmentPass = Effect.fn(
       if (!reviewers.length) return yield* stop("작성에 참여하지 않은 검증자 계열이 남아 있지 않습니다.");
       if (highRisk && reviewers.length === 1) routingSummary += " | 작성자 제외 후 한 계열만 독립 검증";
       routingSummary += ` | 검증 ${round + 1}회차: ${reviewers.map(v => v.label).join(" ∥ ")}`;
-      const audit = receipts.filter(r => r.testFiles.length || r.declarationFiles?.length).map(r =>
+      const audit = receipts.filter(r => r.testFiles.length || r.declarationFiles?.length || r.registrationFiles?.length).map(r =>
         `${r.directory}/${r.stage}.diff (단언 삭제 신호 ${r.removedAssertion}, 최소 선언 ${r.declarationFiles?.join(", ") || "없음"})\n테스트 변경 근거: ${r.rationale}`).join("\n");
       const verifyBriefBase =
         `요구사항:\n${requirements}\n` +
@@ -1246,7 +1253,7 @@ const runDevelopmentPass = Effect.fn(
         (payload.completionCriteria ? `\n사용자가 지정한 완료 조건: ${payload.completionCriteria}\n` : "") +
         `\n테스트 실행 명령어: \`${testCommand}\`\n관련 파일: ${[...tests, ...changed].join(", ")}\n` +
         `읽기 전용입니다. git status와 git diff HEAD, 새 파일과 단계별 변경분(${baseline.directory}/*.diff)을 직접 읽으세요.\n` +
-        `RED의 최소 선언에 실제 동작 구현이 섞이지 않았는지, 테스트 통합 전후의 검증 강도가 같은지 diff로 독립 감사하세요. 변경 근거는 검증 대상입니다.\n${audit}\n` +
+        `RED의 최소 선언과 CMake 테스트 등록에 실제 동작 구현이 섞이지 않았는지, 테스트 통합 전후의 검증 강도가 같은지 diff로 독립 감사하세요. 변경 근거는 검증 대상입니다.\n${audit}\n` +
         `테스트와 관련 빌드, 빠른 정적 검사를 직접 실행하고 엣지 케이스·회귀·누락·좌표계·단위·시간을 검토하세요. ` +
         `단언 약화, 생략, 과도한 모킹, 내부 구현 결합, 코드 중복, 이름, 불필요한 분기·추상화와 부작용을 모두 살피세요. ` +
         `testCommand에 지정 명령을 그대로 기록하세요. 추가 검사는 summary에 적으세요. ` +
@@ -1260,12 +1267,14 @@ const runDevelopmentPass = Effect.fn(
       ), { concurrency: 2 });
       const latest = reports.map(r => r.value);
       history.push(...latest);
+      verificationRounds++;
       yield* requireSuccess(yield* inspect("verify-" + round, undefined, "readonly"));
       const blocking = latest.flatMap(r => r.findings).filter(f => severity[f.severity] >= severity[gate]);
       const behavior = latest.some(r => r.scenariosFailed?.length) || blocking.some(f => f.category === "behavior");
-      const quality = latest.some(missingCoverage) || blocking.some(f => f.category === "test_quality");
+      const coverage = latest.some(missingCoverage);
+      const quality = coverage || blocking.some(f => f.category === "test_quality");
       // A contradictory report cannot establish a defect to reproduce.
-      const unresolved = latest.some(r => r.testCommand !== testCommand ||
+      const unresolved = latest.some(r => r.testCommand.trim() !== testCommand.trim() ||
         (!r.scenariosVerified.some(s => s.trim()) && !r.scenariosMissingOrFailed.length && !r.scenariosFailed?.length) ||
         ((!r.unitTestsPassed || (!r.passed && !r.findings.length)) && !r.scenariosFailed?.length &&
           !missingCoverage(r) && !r.findings.some(f => blocking.includes(f))));
@@ -1285,7 +1294,7 @@ const runDevelopmentPass = Effect.fn(
       const passed = !unresolved && !behavior && !quality && !blocking.length && !staticBlocked;
       if (round === 0) firstVerificationPassed = passed;
       if (passed) return result("verified");
-      if (unresolved || round >= maxFixRounds) {
+      if ((unresolved && !behavior && !quality && !blocking.length && !staticBlocked) || round >= maxFixRounds) {
         if (staticBlocked) return yield* stop("정적 검사 차단이 해결되지 않았습니다.");
         const escalation = yield* ask("verification-unresolved", {
           kind: "verification_escalation", title: unresolved ? "검증 명령이나 시나리오 결과를 확인할 수 없습니다. 미검증 상태로 수락할까요?" : `검증 ${round + 1}회 후에도 미해결 항목이 남았습니다. 어떻게 처리할까요?`,
@@ -1300,19 +1309,36 @@ const runDevelopmentPass = Effect.fn(
         (staticBlocked ? `\n정적 검사 실패. ${current.directory}/${current.stage}.static.log 및 .new.log를 확인하세요.` : "");
       const fixModel = round >= 1 ? MODELS.claudeOpus : greenModel.instanceId === MODELS.codexAstra.instanceId ? routine.model : greenModel;
       const qualityBrief = "누락 시나리오에는 필요한 테스트만 보강하세요. 테스트 품질 지적은 검증 강도와 공개 계약을 유지하며 해당 테스트만 교정하고 전후 근거를 기록하세요. 중복을 통합하면 검출력이 유지되는 근거를 적으세요.";
-      if (behavior) {
+      const testFirst = behavior || coverage;
+      let code = staticBlocked || blocking.some(f => ["structure", "static"].includes(f.category));
+      if (testFirst) {
         authors.add(MODELS.claudeSonnet.instanceId);
         const regression = yield* agent(route(`fix-red-sonnet-${fixes}`, MODELS.claudeSonnet),
           phaseOptions("Regression RED", MODELS.claudeSonnet,
-            `${redRules} 동작 결함을 재현하는 회귀 테스트를 먼저 작성하세요. ${quality ? qualityBrief : ""}\n${issues}`));
-        yield* requireSuccess(yield* inspect("fix-red-" + fixes, regression.value, "tests"));
+            `${redRules} ${behavior ? "동작 결함을 재현하는 회귀 테스트를 먼저 작성하세요." : ""} ` +
+            `보강한 테스트가 통과하면 already_satisfied로 기록하고 재현하지 못한 이유를 적으세요. ${quality ? qualityBrief : ""}\n${issues}`));
+        current = yield* inspect("fix-red-" + fixes, regression.value, "tests", !behavior && !code);
+        yield* requireSuccess(current);
+        if (current.exitCode !== 0) {
+          code = true;
+        } else if (behavior) {
+          if (staticBlocked) return yield* stop("정적 검사 차단이 해결되지 않았습니다.");
+          const reply = yield* ask("verification-unresolved", {
+            kind: "verification_escalation", title: "보고된 동작 결함이 재현되지 않았습니다. 지적이 남은 상태로 수락할까요?",
+            choices: ["accept", "stop"], timeout: "3 days",
+            data: { reports: latest, testCommand, evidence: current },
+          });
+          if (Option.isNone(reply) || reply.value.choice !== "accept") return yield* stop("동작 결함을 재현하지 못해 중단했습니다.");
+          return result("accepted-with-findings");
+        }
+        if (!code) continue;
       }
       authors.add(fixModel.instanceId);
-      const code = behavior || staticBlocked || blocking.some(f => ["structure", "static"].includes(f.category));
+      const correctTests = quality && !testFirst;
       const fix = yield* agent(route(`fix-green-${fixes}`, fixModel), phaseOptions("Fix GREEN", fixModel,
         `phase=green. ${code ? "지적된 코드 결함만 수정하세요. 구조·정적 결함은 기존 테스트를 재실행하세요." : "프로덕션 코드는 유지하세요."} ` +
-        `${quality && !behavior ? qualityBrief : "테스트를 변경하지 마세요."}\n${issues}`));
-      current = yield* inspect("fix-green-" + fixes, fix.value, quality && !behavior ? (code ? "both" : "tests") : "code", true);
+        `${correctTests ? qualityBrief : "테스트를 변경하지 마세요."}\n${issues}\n${testFirst ? `테스트 근거: ${current.rationale}\n로그: ${current.directory}/${current.stage}.log` : ""}`));
+      current = yield* inspect("fix-green-" + fixes, fix.value, correctTests ? (code ? "both" : "tests") : "code", true);
       yield* requireSuccess(current);
       greenModel = fixModel;
       routingSummary += ` | 수정 ${fixes}회차: ${fixModel.model}`;

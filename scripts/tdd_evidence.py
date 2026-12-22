@@ -11,19 +11,38 @@ import time
 
 
 TEST = re.compile(r"(^|/)(__tests__|tests?|specs?)/|(^|/)(test[_.-]|conftest\.)|[._-](test|spec)s?\.|Tests?\.")
-EMPTY = re.compile(r"^\s*(?:no tests (?:ran|found|collected)|Ran 0 tests|# tests 0|ℹ tests 0|collected 0 items)\b", re.I | re.M)
+EMPTY = re.compile(
+    r"^\s*(?:no tests (?:ran|(?:were )?found|collected)|Ran 0 tests|# tests 0|ℹ tests 0|"
+    r"collected 0 items|\[=+\]\s+Running 0 tests?|Summary:\s+0 tests?)\b", re.I | re.M)
+GO_EMPTY = re.compile(r"^\?\s+\S+\s+\[no test files\]\s*$", re.M)
 ENVIRONMENT = re.compile(
-    r"command not found|:\s*not found\s*$|is not recognized as (?:an )?internal|내부 또는 외부 명령|"
-    r"permission denied|cannot execute binary file", re.I | re.M)
+    r"^(?:'[^']+' (?:is not recognized as (?:an )?internal|.*내부 또는 외부 명령)|"
+    r"(?:[^:\n]+:\s*)+(?:command not found|not found|permission denied|cannot execute binary file)\s*$|"
+    r"PermissionError: \[Errno 13\]|(?:/[^:]+/)?(?:ba)?sh: .*: (?:not found|Permission denied)$)", re.I | re.M)
 BUILD = re.compile(
-    r"ModuleNotFoundError|ImportError|SyntaxError|Cannot find module |ERR_MODULE_NOT_FOUND|"
-    r"compilation (failed|error)|error (TS\d+|CS\d+|C\d+):|fatal error:|error: cannot find symbol|"
-    r"^.+:\d+(?::\d+)?: error:|^error\[E\d+\]:|^error: could not compile|"
-    r"error during collection|failed to compile|build failed", re.I | re.M)
+    r"^(?:E\s+)?(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError):|"
+    r"^(?:Error(?: \[ERR_MODULE_NOT_FOUND\])?: Cannot find (?:module|package) |"
+    r".+:\d+(?::\d+)?: (?:fatal )?error:|error\[E\d+\]:|error: could not compile|"
+    r".*\berror (?:TS|CS|C)\d+:|(?:fatal )?error: cannot find symbol|"
+    r"Failed to compile\b|BUILD FAILED\b|compilation (?:failed|error)\b|.*errors? during collection\b)", re.I | re.M)
 SKIP = re.compile(
-    r"(?i)(?:[.@]\s*(?:skip(?:If|Unless|Test)?|xfail|Disabled|Ignore|todo|only)\b|"
-    r"\b(?:skip(?:If|Unless|Test)?|xfail|xdescribe|xit|GTEST_SKIP)\s*\(|\bDISABLED_\w+)")
+    r"(?:@(?:unittest\.)?(?:expectedFailure|skip(?:If|Unless)?|Disabled|Ignore)\b|"
+    r"\bpytest\.mark\.(?:skip(?:if)?|xfail)\b|\b(?:it|test|describe|suite)(?:\.each)?\.(?:skip|only|todo)\b|"
+    r"\b(?:t|b|tb)\.Skip(?:Now|f)?\s*\(|\b(?:self\.skipTest|pytest\.(?:skip|xfail)|this\.skip)\s*\(|"
+    r"(?<![\w.])(?:skip|xfail|xdescribe|xit|xtest|GTEST_SKIP)\s*\(|\bDISABLED_\w+)")
 ASSERTION = re.compile(r"\b(assert\w*|expect|require|CHECK\w*|ASSERT\w*|EXPECT\w*)\b")
+
+
+def registers_tests(patch):
+    # A shared CMake file is exempt only for an additive test registration diff.
+    changes = [line for line in patch.splitlines() if line.startswith(("+", "-"))
+               and not line.startswith(("+++", "---")) and line[1:].strip()]
+    if not changes or any(line.startswith("-") for line in changes):
+        return False
+    additions = "\n".join(line[1:].split("#", 1)[0] for line in changes)
+    return bool(re.fullmatch(
+        r"(?:\s*(?:ament_add_gtest|ament_add_gmock|catkin_add_gtest|add_test|gtest_discover_tests|"
+        r"gtest_add_tests)\s*\([^()]*\))+\s*", additions, re.I))
 
 
 def detect(root):
@@ -45,21 +64,39 @@ SUMMARY = re.compile(
     r"Checked \d+ files? in\b|Success: no issues found\b|No fixes applied\.)")
 
 
+PYLINT = re.compile(r"^(.+?):\d+:\d+: ([EWRC]\d{4}: .*)$", re.M)
+
+
 def diagnostics(output):
     # Keep file, rule, message and multiplicity. Moving a line isn't a new warning.
+    pylint = PYLINT.findall(output)
+    if pylint:
+        return collections.Counter(f"{path}: {issue}" for path, issue in pylint)
     source = ""
     lines = []
+    biome = []
+    header = None
     for line in output.splitlines():
         line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
-        if not line or SUMMARY.match(line):
+        # Biome emits a location and rule, then a message followed by a code frame.
+        match = re.match(r"^(.+?):\d+:\d+\s+((?:lint|assist|parse|format)(?:/\S+)*)\b", line)
+        if match:
+            header = " ".join(match.groups())
+            biome.append(header)
+            continue
+        if header and re.match(r"^[×!ℹi]\s+", line):
+            biome[-1] += " " + line
+            header = None
+            continue
+        if not line or SUMMARY.match(line) or re.match(r"^\d+ errors? and \d+ warnings? potentially fixable", line):
             continue
         if re.match(r"^(\w:)?[/\\].*\.\w+$", line):
             source = line
             continue
         if re.match(r"^\d+:\d+\s", line):
-            line = source + " " + re.sub(r"^\d+:\d+\s+", "", line)
+            line = source + " " + " ".join(line.split()[1:])
         lines.append(re.sub(r":\d+(:\d+)?:", ":", line))
-    return collections.Counter(lines)
+    return collections.Counter(biome or lines)
 
 
 def execute(command, root, log):
@@ -80,7 +117,7 @@ def test_failure(code, output, expected, baseline):
             return "environment"
         if BUILD.search(output):
             return "build"
-    if EMPTY.search(output):
+    if EMPTY.search(output) or (GO_EMPTY.search(output) and not re.search(r"^(?:ok|FAIL)\s+", output, re.M)):
         return "empty"
     if not code:
         return None
@@ -106,7 +143,9 @@ def lint(root, directory, request, baseline):
     code, output = execute(command, root, directory / (request["stage"] + ".static.log"))
     result["staticExit"] = code
     warnings = diagnostics(output)
-    if code not in (0, 1) or (code and (ENVIRONMENT.search(output) or not warnings)):
+    # Pylint uses bit flags for error, warning, refactor and convention diagnostics.
+    pylint = code > 0 and not (code & ~30) and PYLINT.search(output)
+    if (code not in (0, 1) and not pylint) or (code and (ENVIRONMENT.search(output) or not warnings)):
         return dict(result, staticStatus="error")
     base = directory / "warnings.json"
     if baseline:
@@ -150,8 +189,12 @@ def collect(request):
                GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
 
     def snapshot():
-        git("read-tree", "HEAD")
-        git("add", "-A", "--", ".")
+        unborn = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                                cwd=root, env=env, stdout=subprocess.DEVNULL).returncode == 1
+        git("read-tree", "--empty" if unborn else "HEAD")
+        # Exclude generated bytecode, while still observing changes to tracked files.
+        git("add", "-A", "--", ".", ":(exclude,glob)**/__pycache__/*.pyc")
+        git("add", "-u", "--", ".")
         return git("write-tree").strip()
 
     tree = snapshot()
@@ -159,14 +202,17 @@ def collect(request):
     diff = ("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv")
     paths = git(*diff, "--name-only", "-z", previous, tree).split("\0")[:-1]
     known = set(request.get("testFiles", []))
-    tests = [p for p in paths if TEST.search(p) or p in known]
+    registrations = [p for p in paths if Path(p).name == "CMakeLists.txt" and
+                     registers_tests(git(*diff, "-U0", previous, tree, "--", p))]
+    tests = [p for p in paths if p not in registrations and (TEST.search(p) or p in known)]
     patch = directory / (stage + ".diff")
     patch.write_text(git(*diff, previous, tree), encoding="utf-8")
     test_diff = git(*diff, "-U0", previous, tree, "--", *tests) if tests else ""
     lines = test_diff.splitlines()
-    added_skip = any(s.startswith("+") and not s.startswith("+++") and SKIP.search(s) for s in lines)
+    additions = (s[1:].strip() for s in lines if s.startswith("+") and not s.startswith("+++"))
+    added_skip = any(SKIP.search(re.split(r"//|#|/\*", s)[0]) for s in additions)
     removed = any(s.startswith("-") and ASSERTION.search(s) for s in lines)
-    deleted = "deleted file mode " in test_diff
+    deleted = [p for p in tests if not os.path.lexists(root / p)]
     command = request["testCommand"]
     if not command.strip():
         raise ValueError("Missing test command")
@@ -176,9 +222,10 @@ def collect(request):
     if snapshot() != tree:
         failure = "mutated"
     return dict(directory=str(directory), tree=tree, stage=stage, changedFiles=paths, testFiles=tests,
-                removedAssertion=removed, addedSkip=added_skip, deletedTest=deleted,
+                removedAssertion=removed, addedSkip=added_skip, deletedTest=bool(deleted),
+                deletedTestFiles=deleted, registrationFiles=registrations,
                 exitCode=code, failure=failure, elapsedMs=round((time.monotonic() - start) * 1000), **static)
 
 
 if __name__ == "__main__":
-    print(json.dumps(collect(json.load(sys.stdin))))
+    print(json.dumps(collect(json.loads(sys.stdin.buffer.read()))))

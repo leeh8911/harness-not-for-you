@@ -95,9 +95,10 @@ class EvidenceTests(unittest.TestCase):
             "python_bin": sys.executable, "repo_dir": str(Path(__file__).resolve().parents[1]),
         }), encoding="utf-8")
         (self.root / "check.js").write_text(
-            "require('node:assert').ok(true); if (require('fs').existsSync('check.test.js')) require('./check.test')")
+            "require('node:assert').equal(process.env.PYTHONUTF8, '0'); "
+            "if (require('fs').existsSync('check.test.js')) require('./check.test')")
         proc = subprocess.run([node, str(Path(__file__).with_name("tdd-runtime.mjs")), str(self.root)],
-                              env={**os.environ, "HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(home)},
+                              env={**os.environ, "HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(home), "PYTHONUTF8": "0"},
                               capture_output=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout)
@@ -105,6 +106,7 @@ class EvidenceTests(unittest.TestCase):
                           "steps": []})
         self.assertTrue(record["firstVerificationPassed"])
         self.assertEqual(record["evidence"][1]["testFiles"], 1)
+        self.assertEqual(record["evidence"][1]["registrationFiles"], 1)
         self.assertNotIn(str(home), json.dumps(record))
 
     def test_exit_status_and_failure_kind(self):
@@ -146,3 +148,77 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.run_stage("final", runStatic=True, **opts)["newWarnings"], 0)
         lint.write_text(lint.read_text().replace("invalid type", "invalid expression"))
         self.assertEqual(self.run_stage("final", runStatic=True, **opts)["newWarnings"], 1)
+
+    def test_red_with_unrelated_logs_and_bytecode_in_unborn_repo(self):
+        self.root = self.root.parent / "unborn"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.command = f'"{sys.executable}" -m unittest discover'
+        (self.root / "test_old.py").write_text(
+            "import unittest\nclass Tests(unittest.TestCase):\n"
+            "    def test_logging(self): print('WARN permission denied for guest: SyntaxError')\n")
+        self.assertIsNone(self.run_stage("baseline")["failure"])
+        (self.root / "test_new.py").write_text(
+            "import unittest\nclass Tests(unittest.TestCase):\n"
+            "    def test_result(self): self.assertEqual(1, 2, 'expected two')\n")
+        red = self.run_stage("tdd-red", expectedFailure="expected two")
+        self.assertEqual(red["failure"], "expected")
+        self.assertEqual(red["changedFiles"], ["test_new.py"])
+
+    def test_skip_apis_not_arbitrary_methods(self):
+        self.run_stage("baseline")
+        file = self.root / "test_ui.js"
+        file.write_text("expect(button.disabled).toBe(true)\nstream.skip(1)\nobjects.only('id')\n"
+                        "# Parse the file. Skip the header row.\n// test.skip('example')\n")
+        self.assertFalse(self.run_stage("tdd-red")["addedSkip"])
+        for line in ["@unittest.expectedFailure", "t.SkipNow()", "it.only('case')", "@pytest.mark.xfail"]:
+            file.write_text(line)
+            self.assertTrue(self.run_stage("tdd-red")["addedSkip"], line)
+
+    def test_registration_diff_is_isolated_from_other_cmake_edits(self):
+        cmake = self.root / "CMakeLists.txt"
+        cmake.write_text("project(example)\n")
+        self.run_stage("baseline")
+        for stage in ("tdd-red", "fix-red-1"):
+            cmake.write_text(cmake.read_text() + "ament_add_gtest(my_test\n test/test.cpp)\n")
+            self.assertEqual(self.run_stage(stage)["registrationFiles"], ["CMakeLists.txt"])
+            cmake.write_text(cmake.read_text() + "add_test(NAME x COMMAND x)\nadd_library(prod x.cpp)\n")
+            self.assertEqual(self.run_stage(stage)["registrationFiles"], [])
+
+    def test_empty_suite_reports_with_success_exit(self):
+        from scripts.tdd_evidence import test_failure
+        for line in ["No tests were found!!!", "[==========] Running 0 tests from 0 test suites.",
+                     "?   \tpkg\t[no test files]", "Summary: 0 tests, 0 errors, 0 failures, 0 skipped"]:
+            self.assertEqual(test_failure(0, line, "", False), "empty", line)
+        self.assertIsNone(test_failure(0, "?   \tpkg\t[no test files]\nok\tother\t0.1s", "", False))
+
+    def test_pylint_bitmask_requires_real_diagnostics(self):
+        lint = self.root / "lint.py"
+        opts = dict(staticCommand=f'"{sys.executable}" lint.py', staticMode="new-only")
+        lint.write_text("print('a.py:1:0: W0611: unused (unused-import)')\nraise SystemExit(4)")
+        self.assertEqual(self.run_stage("baseline", **opts)["staticStatus"], "baseline")
+        lint.write_text("print('a.py:2:1: W0611: unused (unused-import)')\n"
+                        "print('Your code has been rated at 5.00/10')\nraise SystemExit(4)")
+        self.assertEqual(self.run_stage("final", runStatic=True, **opts)["newWarnings"], 0)
+        lint.write_text("print('unrecognized command')\nraise SystemExit(4)")
+        self.assertEqual(self.run_stage("final", runStatic=True, **opts)["staticStatus"], "error")
+
+    @unittest.skipUnless(os.getenv("TDD_JS_LINT_BIN"), "Requires local ESLint and Biome executables")
+    def test_installed_linters_ignore_position_and_summary_changes(self):
+        from unittest.mock import patch
+        source = self.root / "sample.js"
+        (self.root / "eslint.config.mjs").write_text(
+            'export default [{rules:{"prefer-const":"error","no-var":"error"}}];')
+        with patch.dict(os.environ, PATH=os.environ["TDD_JS_LINT_BIN"] + os.pathsep + os.environ["PATH"]):
+            for command, before, after, extra in [
+                ("eslint .", "let a=0;\nvar b=1;\nconsole.log(a,b);", "const a=0;\nvar b=1;\nconsole.log(a,b);", "\nvar c=3;"),
+                ("biome lint .", "debugger;\n", "\n\ndebugger;\n", "debugger;\n"),
+            ]:
+                with self.subTest(command=command):
+                    (self.root / "package.json").write_text(json.dumps({"scripts": {"lint": command}}))
+                    source.write_text(before)
+                    self.assertEqual(self.run_stage("baseline")["staticStatus"], "baseline")
+                    source.write_text(after)
+                    self.assertEqual(self.run_stage("final", runStatic=True)["newWarnings"], 0)
+                    source.write_text(after + extra)
+                    self.assertEqual(self.run_stage("final", runStatic=True)["newWarnings"], 1)

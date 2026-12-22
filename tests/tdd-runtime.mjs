@@ -49,10 +49,13 @@ while (!state.done) {
   const red = name === "tdd-red", refactor = name === "tdd-refactor";
   const phase = red ? "red" : refactor ? "refactor" : "green";
   if (red) {
+    writeFileSync(join(worktreePath, "CMakeLists.txt"), "add_test(NAME check COMMAND node check.js)\n");
     writeFileSync(join(worktreePath, "calc.js"), "module.exports = function calc() {}");
     writeFileSync(join(worktreePath, "check.test.js"),
       "require('node:assert').equal(require('./calc')(), 2, 'expected result 2')");
   }
+  if (name === "tdd-green") writeFileSync(join(worktreePath, "CMakeLists.txt"),
+    "project(check)\nadd_test(NAME check COMMAND node check.js)\n");
   if (refactor) writeFileSync(join(worktreePath, "calc.js"), "module.exports = require('./renamed')");
   if (name === "tdd-green" || name === "tdd-recovery")
     writeFileSync(join(worktreePath, "calc.js"), "module.exports = () => 2");
