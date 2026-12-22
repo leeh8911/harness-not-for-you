@@ -203,7 +203,8 @@ CLEAN_SUMMARY = re.compile(
     r"Checked \d+ files? in [\d.]+(?:µs|μs|us|ms|s)\. No fixes applied\.|"
     r"Your code has been rated at [\d.]+/10.*")
 DIAGNOSTIC_DETAIL = re.compile(
-    r"Found \d+ (?:errors?|warnings?)\b|(?:\[\*\] )?\d+ (?:fixable|unsafe fix)|"
+    r"No fixes available \(\d+ hidden fix(?:es)? can be enabled with the --unsafe-fixes option\)\.$|"
+    r"Found \d+ infos?\.$|Found \d+ (?:errors?|warnings?)\b|(?:\[\*\] )?\d+ (?:fixable|unsafe fix)|"
     r"\*+ Module |✖ \d+ problems?|(?:\d+ errors? and )?\d+ warnings? potentially fixable|"
     r"(?:check|lint|format) ━+")
 

@@ -388,3 +388,28 @@ class EvidenceTests(unittest.TestCase):
         row = self.run_stage("tdd-green")
         self.assertEqual(row["exitCode"], 0)
         self.assertTrue(row["addedSkip"])
+
+    def test_ruff_hidden_fixes_and_biome_info_keep_real_diagnostics(self):
+        lint = self.root / "lint.py"
+        opts = dict(staticCommand=f'"{sys.executable}" lint.py', staticMode="new-only", runStatic=True)
+        for issue, summary, code in (
+            ("a.py:1:3: F841 unused variable",
+             "Found 1 error.\nNo fixes available (1 hidden fix can be enabled with the --unsafe-fixes option).", 1),
+            ("a.js:1:3 lint/style/useConst ━━━\n  ℹ Prefer const.", "Found 1 info.", 0),
+        ):
+            with self.subTest(summary=summary):
+                def check(stage, output):
+                    lint.write_text(f"import sys\nsys.stdout.buffer.write({output.encode()!r})\nraise SystemExit({code})",
+                                    encoding="ascii")
+                    return self.run_stage(stage, **opts)
+
+                original = issue + "\n" + summary
+                self.assertEqual(check("baseline", original)["staticStatus"], "baseline")
+                same = check("same", original.replace(":1:3", ":8:3"))
+                self.assertEqual((same["staticStatus"], same["newWarnings"]), ("clean", 0))
+                plural = summary.replace("1 hidden fix ", "2 hidden fixes ").replace("1 error.", "2 errors.")
+                plural = plural.replace("1 info.", "2 infos.")
+                extra = check("extra", issue + "\n" + issue.replace("a.", "b.") + "\n" + plural)
+                self.assertEqual((extra["staticStatus"], extra["newWarnings"]), ("new", 1))
+                self.assertIn(check("unknown", original + "\nmain.go")["staticStatus"], {"unparsed", "error"})
+                self.assertIn(check("summary", summary)["staticStatus"], {"unparsed", "error"})
