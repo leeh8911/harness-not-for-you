@@ -50,7 +50,7 @@ class EvidenceTests(unittest.TestCase):
         test.write_text("pytest.skip()\n")
         (self.root / "check.py").write_text("print('ModuleNotFoundError: expected 2')\nexit(1)\n")
         result = self.run_stage("green", expectedFailure="expected 2")
-        self.assertEqual(result["failure"], "environment")
+        self.assertEqual(result["failure"], "build")
         self.assertTrue(result["removedAssertion"] and result["addedSkip"])
         self.assertTrue((Path(result["directory"]) / "green.diff").exists())
 
@@ -73,7 +73,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("lint", detect(self.root))
         self.run_stage("baseline", staticMode="off")
         (self.root / "check.py").write_text("print('foo.cpp:5:7: error: expected 2')\\nexit(1)")
-        self.assertEqual(self.run_stage("red", expectedFailure="expected 2")["failure"], "environment")
+        self.assertEqual(self.run_stage("red", expectedFailure="expected 2")["failure"], "build")
 
     def test_distinct_nonexecution_and_mutation(self):
         self.assertEqual(self.run_stage("baseline")["staticStatus"], "not-run")
@@ -94,8 +94,8 @@ class EvidenceTests(unittest.TestCase):
         state.joinpath("state.json").write_text(json.dumps({
             "python_bin": sys.executable, "repo_dir": str(Path(__file__).resolve().parents[1]),
         }), encoding="utf-8")
-        (self.root / "calc.js").write_text("module.exports = 1")
-        (self.root / "check.js").write_text("require('./check.test')")
+        (self.root / "check.js").write_text(
+            "require('node:assert').ok(true); if (require('fs').existsSync('check.test.js')) require('./check.test')")
         proc = subprocess.run([node, str(Path(__file__).with_name("tdd-runtime.mjs")), str(self.root)],
                               env={**os.environ, "HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(home)},
                               capture_output=True, encoding="utf-8")
@@ -106,3 +106,43 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(record["firstVerificationPassed"])
         self.assertEqual(record["evidence"][1]["testFiles"], 1)
         self.assertNotIn(str(home), json.dumps(record))
+
+    def test_exit_status_and_failure_kind(self):
+        baseline = self.run_stage("baseline")
+        self.assertEqual((baseline["exitCode"], baseline["failure"]), (1, "preexisting"))
+        checks = [
+            ("print('permission denied SyntaxError ImportError')", None),
+            ("print('Ran 0 tests in 0.1s')", "empty"),
+            ("import missing_tdd_dependency", "build"),
+            ("print('foo.cpp:4:2: error: invalid type')\nexit(1)", "build"),
+        ]
+        for code, expected in checks:
+            (self.root / "check.py").write_text(code)
+            self.assertEqual(self.run_stage("tdd-refactor")["failure"], expected)
+        self.command = "missing_command_for_tdd_evidence"
+        self.assertEqual(self.run_stage("tdd-green")["failure"], "environment")
+
+    def test_git_config_and_skip_signals(self):
+        self.git("config", "color.ui", "always")
+        self.git("config", "diff.external", "git --version")
+        self.run_stage("baseline")
+        file = self.root / "example_test.cpp"
+        for line, expected in [("skip_header();", False), ("GTEST_SKIP();", True),
+                               ("TEST(Foo, DISABLED_example) {}", True), ("pytest.skip()", True)]:
+            file.write_text(line)
+            self.assertEqual(self.run_stage("red")["addedSkip"], expected, line)
+        file.unlink()
+        self.assertTrue(self.run_stage("red")["deletedTest"])
+
+    def test_static_diagnostics_are_not_build_failures_or_summaries(self):
+        lint = self.root / "lint.py"
+        opts = dict(staticCommand=f'"{sys.executable}" lint.py', staticMode="new-only")
+        lint.write_text("print('file.py:3: error: wrong type [arg-type]')\n"
+                        "print('file.cpp:3:4: error: invalid type')\n"
+                        "print('Checked 3 files in 2ms. No fixes applied.')\n"
+                        "print('[*] 2 fixable with the --fix option.')\nexit(1)")
+        self.assertEqual(self.run_stage("baseline", **opts)["staticStatus"], "baseline")
+        lint.write_text(lint.read_text().replace(":3:", ":8:").replace("2ms", "4ms").replace("2 fixable", "1 fixable"))
+        self.assertEqual(self.run_stage("final", runStatic=True, **opts)["newWarnings"], 0)
+        lint.write_text(lint.read_text().replace("invalid type", "invalid expression"))
+        self.assertEqual(self.run_stage("final", runStatic=True, **opts)["newWarnings"], 1)

@@ -209,6 +209,7 @@ const TddPhaseResult = Schema.Struct({
   failedTests: Schema.Number,
   summary: Schema.String,
   testOutputSnippet: Schema.String,
+  declarationFiles: Schema.optional(Schema.Array(Schema.String)),
   redKind: Schema.Literals(["expected", "characterization", "already_satisfied", "none"]),
   expectedFailure: Schema.String,
   refactorDecision: Schema.Literals(["changed", "no_change", "deferred", "none"]),
@@ -225,6 +226,8 @@ const Evidence = Schema.Struct({
   testFiles: Schema.Array(Schema.String),
   exitCode: Schema.NullOr(Schema.Number),
   failure: Schema.NullOr(Schema.String),
+  buildFailed: Schema.optional(Schema.Boolean),
+  declarationFiles: Schema.optional(Schema.Array(Schema.String)),
   removedAssertion: Schema.Boolean,
   deletedTest: Schema.Boolean,
   addedSkip: Schema.Boolean,
@@ -258,6 +261,7 @@ const VerificationReport = Schema.Struct({
   testCommand: Schema.String,
   scenariosVerified: Schema.Array(Schema.String),
   scenariosMissingOrFailed: Schema.Array(Schema.String),
+  scenariosFailed: Schema.optional(Schema.Array(Schema.String)),
   findings: Schema.Array(Finding),
   summary: Schema.String,
 });
@@ -425,6 +429,7 @@ function formatFindings(report: VerificationReportValue): string {
   if (report.scenariosMissingOrFailed.length > 0) {
     lines.push(`누락/실패 시나리오: ${report.scenariosMissingOrFailed.join(", ")}`);
   }
+  if (report.scenariosFailed?.length) lines.push(`재현된 실패: ${report.scenariosFailed.join(", ")}`);
   if (report.findings.length === 0) {
     lines.push("- 지적 사항 없음");
   } else {
@@ -438,8 +443,8 @@ function formatFindings(report: VerificationReportValue): string {
 
 const severity = { blocker: 3, major: 2, minor: 1 };
 
-function missingScenarios(report: VerificationReportValue) {
-  return report.scenariosMissingOrFailed.length > 0 || !report.scenariosVerified.some(s => s.trim());
+function missingCoverage(report: VerificationReportValue) {
+  return report.scenariosMissingOrFailed.some(s => !report.scenariosFailed?.includes(s));
 }
 
 // Use the same checked-in collector as Mode A. Keep logs and patches local.
@@ -629,7 +634,7 @@ const runDevelopmentPass = Effect.fn(
       `1. 아키텍처·인터페이스 결정사항\n` +
       `2. 구체적이고 재현 가능한 검증 시나리오 (unit, integration, edge-case, safety)\n` +
       `3. 현재 유스케이스에 충분한 최소 테스트와 근거를 unitTestStrategy에 기록하세요. 기존 테스트를 재사용하고 여러 시나리오를 묶으세요. 개수를 늘리거나 일대일 대응을 강제하지 마세요. tddUnits에 RED 케이스와 구현 대상, refactorGoals를 적으세요.\n` +
-      `4. 실행 가능한 최종 testCommand 및 완료 기준(definitionOfDone)`;
+      `4. 최종 testCommand는 Windows에서는 cmd.exe, POSIX에서는 /bin/sh로 Git 루트에서 수정 전부터 실행할 수 있어야 합니다. 새 API의 최소 선언이 필요하면 해당 경로를 targetFiles에 명시하세요. 완료 기준(definitionOfDone)도 적으세요.`;
 
     let plan: FinalPlanValue;
     let planThread: unknown;
@@ -927,7 +932,9 @@ const runDevelopmentPass = Effect.fn(
           brief: revisionContext() +
             `사용자가 미결정 질문에 대해 권장안/합리적 기본값으로 진행하도록 위임했습니다.\n` +
             `아래 항목들을 decisionRecords에 "user-deferred"로 기록하고, 미검증 수치는 제안(proposal)으로 명시한 뒤 FinalPlan을 업데이트하세요 (파일 수정 금지).\n\n` +
-            `위임된 질문:\n${formatBlockingQuestions(activeQuestions)}`,
+            `위임된 질문:\n${formatBlockingQuestions(activeQuestions)}\n` +
+            `독립 검수의 테스트 전략 보완과 제약 제거 사항도 반영하세요. ${activeOmit.join("; ")}\n` +
+            `미검증 값: ${activeUnverified.join("; ")}\n${formatNewlyStopped(activeStopped)}\n${gapAuditSummary}`,
         });
         plan = deferredPlan.value;
         break;
@@ -952,7 +959,7 @@ const runDevelopmentPass = Effect.fn(
           `질문 목록:\n${formatBlockingQuestions(activeQuestions)}\n\n` +
           `사용자 답변:\n${userAnswerText}\n\n` +
           `독립 검수자 참고 사항:\n` +
-          `- 불필요 제약 제거 대상: ${activeOmit.join("; ") || "없음"}\n` +
+          `- 테스트 전략 보완과 불필요 제약 제거 대상: ${activeOmit.join("; ") || "없음"}\n` +
           `- 미검증 수치: ${activeUnverified.join("; ") || "없음"}`,
       });
       plan = updated.value;
@@ -1052,6 +1059,7 @@ const runDevelopmentPass = Effect.fn(
     const changed = new Set<string>();
     const authors = new Set<string>();
     const history: VerificationReportValue[] = [];
+    const targets = new Set(plan.tddUnits.flatMap(u => u.targetFiles));
     let lastCount = 0;
     let firstVerificationPassed = false;
     let fixes = 0;
@@ -1059,7 +1067,7 @@ const runDevelopmentPass = Effect.fn(
     let fallback = false;
     let routingSummary = designRouteLabel;
     const commandRules = `실제 명령 \`${testCommand}\`을 실행하고 통과·실패 수와 phase를 정확히 보고하세요. 삭제·약화·skip·xfail·실행 범위 축소를 금지합니다. ` +
-      `변경 근거는 evidence에 적고 해당 없는 분류는 none, 해당 없는 문자열은 빈 문자열로 두세요. 실패 원인은 implementation, coupled_test, environment, unknown으로 구분하세요.`;
+      `빌드·import 실패 시 변경 diff와 오류를 대조해 원인을 밝히고, 실행 전 실패라면 테스트 수는 0으로 적으세요. 변경 근거는 evidence에 적고 해당 없는 분류는 none, 해당 없는 문자열은 빈 문자열로 두세요. 실패 원인은 implementation, coupled_test, environment, unknown으로 구분하세요.`;
     const context = `${requirements}\n${accumulatedAnswers}\n${assumptionsBlock}\n${plan.summary}\n${plan.architectureDecisions}\n${plan.unitTestStrategy}\n${scenarioText}\n${tddUnitsText}`;
     const target = (model: typeof MODELS.codexAstra) => ({
       project: payload.project, model, workspace: { type: "root" as const }, runtimeMode: "full-access" as const,
@@ -1099,15 +1107,25 @@ const runDevelopmentPass = Effect.fn(
       let failure = r.failure;
       const passed = r.exitCode === 0 && !failure;
       const total = phase ? phase.failedTests + phase.passedTests : 0;
+      const declarations = stage === "tdd-red" && phase?.redKind === "expected"
+        ? r.changedFiles.filter(p => !r.testFiles.includes(p) && targets.has(p) && phase.declarationFiles?.includes(p))
+        : [];
+      const build = failure === "build";
+      const correctingTests = !red && (scope === "tests" || scope === "both");
       if (r.addedSkip || r.deletedTest || (scope === "code" && r.testFiles.length) ||
-          (scope === "tests" && r.changedFiles.some(p => !r.testFiles.includes(p))) ||
+          (scope === "tests" && r.changedFiles.some(p => !r.testFiles.includes(p) && !declarations.includes(p))) ||
           (scope === "readonly" && r.changedFiles.length)) failure = "scope";
-      else if (failure === "mutated" || failure === "environment") { /* never retry infrastructure */ }
+      else if (failure === "mutated" || failure === "environment" || failure === "empty") { /* not a regression */ }
+      else if (build && (red || !phase || !r.changedFiles.length || !phase.evidence.trim() ||
+          !(phase.cause === "implementation" || (refactor && phase.cause === "coupled_test")))) {
+        failure = "build";
+      }
       else if (agentFailed) failure = "agent";
       else if (phase) {
         if (phase.phase !== expectedPhase || phase.testCommand !== testCommand ||
             !Number.isInteger(phase.failedTests) || !Number.isInteger(phase.passedTests) ||
-            phase.failedTests < 0 || phase.passedTests < 0 || !total || total < lastCount) failure = "report";
+            phase.failedTests < 0 || phase.passedTests < 0 ||
+            (!build && (!total || (total < lastCount && !correctingTests)))) failure = "report";
         else if (red) {
           const expected = !["environment", "unknown"].includes(phase.cause) && phase.redKind === "expected" && phase.failedTests > 0 && (stage === "tdd-red" || r.testFiles.length > 0) &&
             failure === "expected" && phase.expectedFailure.trim() && phase.testOutputSnippet.includes(phase.expectedFailure);
@@ -1120,11 +1138,11 @@ const runDevelopmentPass = Effect.fn(
         if (refactor && (!phase.evidence.trim() || phase.refactorDecision === "none" ||
             (phase.refactorDecision === "changed") !== !!r.changedFiles.length)) failure = "decision";
         if (r.testFiles.length && !phase.evidence.trim()) failure = "test-evidence";
-        if ((scope === "both" || scope === "tests") && !red && !r.testFiles.length) failure = "test-evidence";
+        if (correctingTests && !r.testFiles.length) failure = "test-evidence";
         if (stage === "tdd-recovery" && !r.changedFiles.length) failure = "scope";
         if (!failure) lastCount = total;
       } else if (stage !== "baseline" && !passed) failure = failure ?? "unexpected";
-      const row: Receipt = { ...r, failure, ...(phase ? {
+      const row: Receipt = { ...r, failure, buildFailed: build, declarationFiles: declarations, ...(phase ? {
         cause: phase.cause, rationale: phase.evidence, passedTests: phase.passedTests, failedTests: phase.failedTests,
         decision: red ? phase.redKind : phase.refactorDecision,
       } : {}) };
@@ -1141,7 +1159,7 @@ const runDevelopmentPass = Effect.fn(
     }
 
     const baseline = yield* inspect("baseline");
-    yield* requireSuccess(baseline);
+    if (baseline.failure !== "empty") yield* requireSuccess(baseline);
     const simpleDev = riskLevel === "standard" && difficulty === "standard";
     const neon = simpleDev && scope === "cross-module";
     const redModel = neon ? MODELS.geminiNeon : MODELS.claudeSonnet;
@@ -1150,7 +1168,7 @@ const runDevelopmentPass = Effect.fn(
     const redRules = `phase=red. 실제 유스케이스에 필요한 최소 테스트만 작성하고 기존 테스트를 재사용하세요. 프로덕션 코드는 바꾸지 마세요. ` +
       `의도한 단언 실패만 redKind=expected로 기록하고 expectedFailure에 실패 원인을 특정하는 실제 로그 한 줄을 넣으세요. 환경·컴파일 오류는 RED가 아닙니다.`;
     const red = yield* agent(route(simpleDev ? "tdd-red" : "tdd-red-claude", redModel),
-      phaseOptions("TDD RED", redModel, redRules + " 특성화(characterization)나 이미 충족한 경우(already_satisfied)는 기존 동작과 검증 근거를 적으세요."));
+      phaseOptions("TDD RED", redModel, redRules + " 신규 API가 없어서 빌드나 import가 불가능하면 targetFiles 안에서만 빈 선언 또는 미구현 스텁을 허용합니다. 동작 구현은 금지합니다. 실제 경로를 declarationFiles에, 필요성과 변경 내용을 evidence에 기록하고 단언 실패까지 확인하세요. 특성화(characterization)나 이미 충족한 경우(already_satisfied)는 기존 동작과 검증 근거를 적으세요."));
     yield* requireSuccess(yield* inspect("tdd-red", red.value, "tests"));
 
     const initialGreenProvider = greenModel.instanceId;
@@ -1186,7 +1204,7 @@ const runDevelopmentPass = Effect.fn(
     let current = yield* inspect("tdd-refactor", refactor.value, "code", true);
     if (current.failure) {
       if (!["implementation", "coupled_test"].includes(current.failure) || current.exitCode === 0 ||
-          !refactor.value.failedTests) yield* requireSuccess(current);
+          !current.changedFiles.length || (!refactor.value.failedTests && !current.buildFailed)) yield* requireSuccess(current);
       recovery = current.failure;
       const coupled = recovery === "coupled_test";
       const repair = yield* agent(route("tdd-recovery", refactorModel), phaseOptions("TDD recovery", refactorModel,
@@ -1219,8 +1237,8 @@ const runDevelopmentPass = Effect.fn(
       if (!reviewers.length) return yield* stop("작성에 참여하지 않은 검증자 계열이 남아 있지 않습니다.");
       if (highRisk && reviewers.length === 1) routingSummary += " | 작성자 제외 후 한 계열만 독립 검증";
       routingSummary += ` | 검증 ${round + 1}회차: ${reviewers.map(v => v.label).join(" ∥ ")}`;
-      const audit = receipts.filter(r => r.testFiles.length).map(r =>
-        `${r.directory}/${r.stage}.diff (단언 삭제 신호 ${r.removedAssertion})\n테스트 변경 근거: ${r.rationale}`).join("\n");
+      const audit = receipts.filter(r => r.testFiles.length || r.declarationFiles?.length).map(r =>
+        `${r.directory}/${r.stage}.diff (단언 삭제 신호 ${r.removedAssertion}, 최소 선언 ${r.declarationFiles?.join(", ") || "없음"})\n테스트 변경 근거: ${r.rationale}`).join("\n");
       const verifyBriefBase =
         `요구사항:\n${requirements}\n` +
         (userDecisions.length > 0 ? `\n사용자 확정 답변:\n${userDecisions.join("\n\n")}\n` : "") +
@@ -1228,10 +1246,11 @@ const runDevelopmentPass = Effect.fn(
         (payload.completionCriteria ? `\n사용자가 지정한 완료 조건: ${payload.completionCriteria}\n` : "") +
         `\n테스트 실행 명령어: \`${testCommand}\`\n관련 파일: ${[...tests, ...changed].join(", ")}\n` +
         `읽기 전용입니다. git status와 git diff HEAD, 새 파일과 단계별 변경분(${baseline.directory}/*.diff)을 직접 읽으세요.\n` +
-        `테스트 변경을 독립적으로 감사하세요. 변경 근거는 검증 대상입니다.\n${audit}\n` +
+        `RED의 최소 선언에 실제 동작 구현이 섞이지 않았는지, 테스트 통합 전후의 검증 강도가 같은지 diff로 독립 감사하세요. 변경 근거는 검증 대상입니다.\n${audit}\n` +
         `테스트와 관련 빌드, 빠른 정적 검사를 직접 실행하고 엣지 케이스·회귀·누락·좌표계·단위·시간을 검토하세요. ` +
         `단언 약화, 생략, 과도한 모킹, 내부 구현 결합, 코드 중복, 이름, 불필요한 분기·추상화와 부작용을 모두 살피세요. ` +
-        `요구사항에서 직접 도출한 시나리오를 scenariosVerified와 scenariosMissingOrFailed에 구분하고 scenarioId는 null로 두세요. ` +
+        `testCommand에 지정 명령을 그대로 기록하세요. 추가 검사는 summary에 적으세요. ` +
+        `직접 도출한 시나리오를 scenariosVerified와 scenariosMissingOrFailed에 구분하세요. 후자 중 실제 동작 실패만 scenariosFailed에 같은 문구로 적고, 검증 누락만 있으면 빈 배열을 쓰세요. scenarioId는 null로 두세요. ` +
         `passed에는 실행과 시나리오의 성공 여부를 적고 모든 지적을 behavior, structure, static, test_quality로 분류해 심각도와 함께 남기세요.`;
       const reports = yield* Effect.all(reviewers.map(rev =>
         agent(route(`verify-${rev.key}-${round}`, rev.model), {
@@ -1243,9 +1262,13 @@ const runDevelopmentPass = Effect.fn(
       history.push(...latest);
       yield* requireSuccess(yield* inspect("verify-" + round, undefined, "readonly"));
       const blocking = latest.flatMap(r => r.findings).filter(f => severity[f.severity] >= severity[gate]);
-      const behavior = latest.some(r => missingScenarios(r) || !r.unitTestsPassed || (!r.passed && !r.findings.length) || r.testCommand !== testCommand)
-        || blocking.some(f => f.category === "behavior");
-      const quality = blocking.some(f => f.category === "test_quality");
+      const behavior = latest.some(r => r.scenariosFailed?.length) || blocking.some(f => f.category === "behavior");
+      const quality = latest.some(missingCoverage) || blocking.some(f => f.category === "test_quality");
+      // A contradictory report cannot establish a defect to reproduce.
+      const unresolved = latest.some(r => r.testCommand !== testCommand ||
+        (!r.scenariosVerified.some(s => s.trim()) && !r.scenariosMissingOrFailed.length && !r.scenariosFailed?.length) ||
+        ((!r.unitTestsPassed || (!r.passed && !r.findings.length)) && !r.scenariosFailed?.length &&
+          !missingCoverage(r) && !r.findings.some(f => blocking.includes(f))));
       let staticBlocked = current.staticMode === "new-only" && ["new", "error", "no-baseline", "not-run"].includes(current.staticStatus ?? "");
       if (staticBlocked) {
         const answer = yield* ask("static-exception-" + round, {
@@ -1259,14 +1282,14 @@ const runDevelopmentPass = Effect.fn(
           staticBlocked = false;
         }
       }
-      const passed = !behavior && !blocking.length && !staticBlocked;
+      const passed = !unresolved && !behavior && !quality && !blocking.length && !staticBlocked;
       if (round === 0) firstVerificationPassed = passed;
       if (passed) return result("verified");
-      if (round >= maxFixRounds) {
+      if (unresolved || round >= maxFixRounds) {
         if (staticBlocked) return yield* stop("정적 검사 차단이 해결되지 않았습니다.");
         const escalation = yield* ask("verification-unresolved", {
-          kind: "verification_escalation", title: `검증 ${round + 1}회 후에도 미해결 항목이 남았습니다. 어떻게 처리할까요?`,
-          choices: ["accept", "stop"], data: { routingSummary, reports: latest }, timeout: "3 days",
+          kind: "verification_escalation", title: unresolved ? "검증 명령이나 시나리오 결과를 확인할 수 없습니다. 미검증 상태로 수락할까요?" : `검증 ${round + 1}회 후에도 미해결 항목이 남았습니다. 어떻게 처리할까요?`,
+          choices: ["accept", "stop"], data: { routingSummary, testCommand, reports: latest }, timeout: "3 days",
         });
         if (Option.isNone(escalation) || escalation.value.choice !== "accept") return yield* stop("교차 검증 미통과로 종료됨");
         return result("accepted-with-findings");
@@ -1276,7 +1299,7 @@ const runDevelopmentPass = Effect.fn(
       const issues = latest.map(r => formatFindings({ ...r, findings: r.findings.filter(f => blocking.includes(f)) })).join("\n") +
         (staticBlocked ? `\n정적 검사 실패. ${current.directory}/${current.stage}.static.log 및 .new.log를 확인하세요.` : "");
       const fixModel = round >= 1 ? MODELS.claudeOpus : greenModel.instanceId === MODELS.codexAstra.instanceId ? routine.model : greenModel;
-      const qualityBrief = "테스트 품질 지적은 검증 강도와 공개 계약을 유지하며 해당 테스트만 교정하고 전후 근거를 기록하세요.";
+      const qualityBrief = "누락 시나리오에는 필요한 테스트만 보강하세요. 테스트 품질 지적은 검증 강도와 공개 계약을 유지하며 해당 테스트만 교정하고 전후 근거를 기록하세요. 중복을 통합하면 검출력이 유지되는 근거를 적으세요.";
       if (behavior) {
         authors.add(MODELS.claudeSonnet.instanceId);
         const regression = yield* agent(route(`fix-red-sonnet-${fixes}`, MODELS.claudeSonnet),

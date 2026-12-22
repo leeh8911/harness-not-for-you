@@ -267,7 +267,7 @@ test("high-risk work excludes GREEN and REFACTOR providers through two rounds of
   run.send("tdd-green-astra", { outcome: "done", ...phase });
   run.send("tdd-refactor-claude", phase);
   for (const n of [0, 1]) {
-    run.send(`verify-neon-${n}`, verification(false));
+    run.send(`verify-neon-${n}`, findings("behavior"));
     run.send(`fix-red-sonnet-${n + 1}`, phase);
     assert.equal(run.current.model, n === 0 ? astra : models.claudeOpus.model);
     run.send(`fix-green-${n + 1}`, phase);
@@ -393,7 +393,7 @@ test("expensive planning does not leak into revisions, implementation or repair"
   expectAstra(run, "high");
   run.send("tdd-green-astra", { outcome: "done", ...phase });
   run.send("tdd-refactor-claude", phase);
-  run.send("verify-neon-0", verification(false));
+  run.send("verify-neon-0", findings("behavior"));
   run.send("fix-red-sonnet-1", phase);
   expectAstra(run, "high");
 });
@@ -909,12 +909,15 @@ test("the gate is blind, keeps nonblocking findings and rejects missing scenario
     assert.equal(run.current.findings.length, 1);
     assert.equal(run.current.firstVerificationPassed, true);
   }
-  for (const missing of [{ scenariosVerified: [] }, { scenariosMissingOrFailed: ["missing"] }]) {
-    const run = verifyRun({ verificationGate: "blocker" });
-    run.send("verify-astra-0", findings("behavior", "minor", missing));
-    run.send("fix-red-sonnet-1", phaseWith({ failedTests: 0 }));
-    assert.match(run.current.name, /fix-red.*중단/);
-  }
+  const unverified = verifyRun({ verificationGate: "blocker" });
+  unverified.send("verify-astra-0", findings("behavior", "minor", { scenariosVerified: [] }));
+  assert.equal(unverified.current.name, "verification-unresolved");
+  const failed = verifyRun({ verificationGate: "blocker" });
+  failed.send("verify-astra-0", findings("behavior", "minor", {
+    scenariosMissingOrFailed: ["wrong result"], scenariosFailed: ["wrong result"],
+  }));
+  failed.send("fix-red-sonnet-1", phaseWith({ failedTests: 0 }));
+  assert.match(failed.current.name, /fix-red.*중단/);
 });
 
 test("behavior requires a regression test while other fixes use one direct correction", () => {
@@ -986,4 +989,65 @@ test("REFACTOR allows evidence-backed deferral and stops test changes outside re
   const changed = refactorRun({ observations: { "tdd-refactor": { testFiles: ["test.py"] } } });
   changed.send("tdd-refactor", phase);
   assert.match(changed.current.name, /scope/);
+});
+
+test("default gap answers preserve the independent test strategy audit", () => {
+  const run = develop({});
+  assert.match(run.current.options.brief, /cmd\.exe/);
+  run.send("plan-astra", plan);
+  const checked = audit([{ ...question, revisesIntent: false }]);
+  checked.value.preserveOrOmitWithoutAsking = ["cover empty inputs without another mock"];
+  run.send("design-review-claude-0", checked);
+  run.send("resolve-gaps-0", reply("proceed-with-defaults"));
+  assert.match(run.current.options.brief, /cover empty inputs without another mock/);
+});
+
+test("compilation failures are not RED and need evidence of a code regression for recovery", () => {
+  const broken = { failure: "build", exitCode: 1, changedFiles: ["a.ts"] };
+  const red = redRun({ observations: { "tdd-red": { ...broken, changedFiles: ["a.test.ts"] } } });
+  red.send("tdd-red", phaseWith({ cause: "implementation" }));
+  assert.match(red.current.name, /중단/);
+  for (const cause of ["implementation", "unknown", "environment"]) {
+    const run = refactorRun({ observations: { "tdd-refactor": broken } });
+    run.send("tdd-refactor", phaseWith({ cause, refactorDecision: "changed", passedTests: 0, failedTests: 0 }));
+    if (cause === "implementation") assert.equal(run.current.name, "tdd-recovery");
+    else assert.match(run.current.name, /중단/);
+  }
+  const run = redRun({ observations: { "tdd-green": broken } });
+  run.send("tdd-red", phase);
+  run.send("tdd-green", { outcome: "done", ...phaseWith({ cause: "implementation", passedTests: 0, failedTests: 0 }) });
+  assert.equal(run.current.name, "tdd-green-fallback");
+});
+
+test("a command discrepancy is unresolved verification, not a regression", () => {
+  const run = verifyRun();
+  const report = verification();
+  report.value.testCommand += " && lint";
+  run.send("verify-astra-0", report);
+  assert.equal(run.current.name, "verification-unresolved");
+  run.send("verification-unresolved", reply("accept"));
+  assert.equal(run.current.status, "accepted-with-findings");
+});
+
+test("missing coverage and duplicate cases can be corrected with passing tests only", () => {
+  for (const type of ["missing", "duplicate"]) {
+    const run = verifyRun({ observations: { "fix-green-1": { changedFiles: ["test.py"], testFiles: ["test.py"] } } });
+    const report = type === "missing" ? verification(false) : findings("test_quality");
+    if (type === "missing") report.value.scenariosMissingOrFailed.push("empty input");
+    run.send("verify-astra-0", report);
+    run.send("fix-green-1", phaseWith({ passedTests: type === "missing" ? 3 : 1, evidence: "same assertions in table" }));
+    run.send("verify-astra-1", verification());
+    assert.equal(run.current.status, "verified");
+  }
+});
+
+test("baseline failures and unplanned production edits cannot become RED", () => {
+  const run = redRun({ observations: { baseline: { failure: "preexisting", exitCode: 1 } } });
+  assert.match(run.current.name, /baseline.*preexisting/);
+  const edited = redRun({ observations: {
+    baseline: { failure: "empty", exitCode: 5 },
+    "tdd-red": { changedFiles: ["a.test.ts", "a.ts"] },
+  } });
+  edited.send("tdd-red", phaseWith({ declarationFiles: ["a.ts"] }));
+  assert.match(edited.current.name, /scope/);
 });

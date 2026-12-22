@@ -11,13 +11,18 @@ import time
 
 
 TEST = re.compile(r"(^|/)(__tests__|tests?|specs?)/|(^|/)(test[_.-]|conftest\.)|[._-](test|spec)s?\.|Tests?\.")
-INFRA = re.compile(
-    r"ModuleNotFoundError|ImportError|SyntaxError|TypeError: Cannot find module|Cannot find module |"
-    r"command not found|is not recognized as|no tests (ran|found|collected)|Ran 0 tests|"
+EMPTY = re.compile(r"^\s*(?:no tests (?:ran|found|collected)|Ran 0 tests|# tests 0|ℹ tests 0|collected 0 items)\b", re.I | re.M)
+ENVIRONMENT = re.compile(
+    r"command not found|:\s*not found\s*$|is not recognized as (?:an )?internal|내부 또는 외부 명령|"
+    r"permission denied|cannot execute binary file", re.I | re.M)
+BUILD = re.compile(
+    r"ModuleNotFoundError|ImportError|SyntaxError|Cannot find module |ERR_MODULE_NOT_FOUND|"
     r"compilation (failed|error)|error (TS\d+|CS\d+|C\d+):|fatal error:|error: cannot find symbol|"
-    r"^.+:\d+(?::\d+)?: error:|^error\[E\d+\]:|^error: could not compile|^# tests 0\b|"
-    r"error during collection|failed to compile|build failed|permission denied", re.I | re.M)
-SKIP = re.compile(r"(?i)(?:[.@]\s*(?:skip\w*|xfail|Disabled|Ignore|todo|only)\b|\b(?:skip\w*|xfail|xdescribe|xit)\s*\()")
+    r"^.+:\d+(?::\d+)?: error:|^error\[E\d+\]:|^error: could not compile|"
+    r"error during collection|failed to compile|build failed", re.I | re.M)
+SKIP = re.compile(
+    r"(?i)(?:[.@]\s*(?:skip(?:If|Unless|Test)?|xfail|Disabled|Ignore|todo|only)\b|"
+    r"\b(?:skip(?:If|Unless|Test)?|xfail|xdescribe|xit|GTEST_SKIP)\s*\(|\bDISABLED_\w+)")
 ASSERTION = re.compile(r"\b(assert\w*|expect|require|CHECK\w*|ASSERT\w*|EXPECT\w*)\b")
 
 
@@ -35,13 +40,18 @@ def detect(root):
     return ""
 
 
+SUMMARY = re.compile(
+    r"^(?:Found \d+ (?:errors?|warnings?)\b|All checks passed|✖|\d+ problems?|\[\*\]\s+\d+ fixable\b|"
+    r"Checked \d+ files? in\b|Success: no issues found\b|No fixes applied\.)")
+
+
 def diagnostics(output):
     # Keep file, rule, message and multiplicity. Moving a line isn't a new warning.
     source = ""
     lines = []
     for line in output.splitlines():
         line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
-        if not line or re.match(r"^(Found \d+ errors?|All checks passed|✖|[0-9]+ problems?)", line):
+        if not line or SUMMARY.match(line):
             continue
         if re.match(r"^(\w:)?[/\\].*\.\w+$", line):
             source = line
@@ -57,7 +67,26 @@ def execute(command, root, log):
     with log.open("wb") as f:
         code = subprocess.run(command, cwd=root, shell=True, stdin=subprocess.DEVNULL,
                               stdout=f, stderr=subprocess.STDOUT).returncode
-    return code, log.read_text(encoding="utf-8", errors="replace")
+    data = log.read_bytes()
+    try:
+        return code, data.decode("utf-8")
+    except UnicodeDecodeError:
+        return code, data.decode("oem" if os.name == "nt" else "utf-8", errors="replace")
+
+
+def test_failure(code, output, expected, baseline):
+    if code:
+        if code in (126, 127, 9009) or ENVIRONMENT.search(output):
+            return "environment"
+        if BUILD.search(output):
+            return "build"
+    if EMPTY.search(output):
+        return "empty"
+    if not code:
+        return None
+    if baseline:
+        return "preexisting"
+    return "expected" if expected and expected in output and code > 0 else "unexpected"
 
 
 def lint(root, directory, request, baseline):
@@ -76,9 +105,9 @@ def lint(root, directory, request, baseline):
         return result
     code, output = execute(command, root, directory / (request["stage"] + ".static.log"))
     result["staticExit"] = code
-    if code not in (0, 1) or INFRA.search(output) or (code and not output.strip()):
-        return dict(result, staticStatus="error")
     warnings = diagnostics(output)
+    if code not in (0, 1) or (code and (ENVIRONMENT.search(output) or not warnings)):
+        return dict(result, staticStatus="error")
     base = directory / "warnings.json"
     if baseline:
         base.write_text(json.dumps(warnings), encoding="utf-8")
@@ -127,27 +156,22 @@ def collect(request):
 
     tree = snapshot()
     previous = tree if baseline else request["tree"]
-    paths = git("diff", "--no-renames", "--name-only", "-z", previous, tree).split("\0")[:-1]
+    diff = ("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv")
+    paths = git(*diff, "--name-only", "-z", previous, tree).split("\0")[:-1]
     known = set(request.get("testFiles", []))
     tests = [p for p in paths if TEST.search(p) or p in known]
     patch = directory / (stage + ".diff")
-    patch.write_text(git("diff", "--no-renames", previous, tree), encoding="utf-8")
-    test_diff = git("diff", "--no-renames", "-U0", previous, tree, "--", *tests) if tests else ""
+    patch.write_text(git(*diff, previous, tree), encoding="utf-8")
+    test_diff = git(*diff, "-U0", previous, tree, "--", *tests) if tests else ""
     lines = test_diff.splitlines()
     added_skip = any(s.startswith("+") and not s.startswith("+++") and SKIP.search(s) for s in lines)
     removed = any(s.startswith("-") and ASSERTION.search(s) for s in lines)
     deleted = "deleted file mode " in test_diff
-    code, failure = None, None
-    if not baseline:
-        command = request["testCommand"]
-        if not command.strip():
-            raise ValueError("Missing test command")
-        code, output = execute(command, root, directory / (stage + ".log"))
-        expected = request.get("expectedFailure", "").strip()
-        if INFRA.search(output) or code in (126, 127, 9009):
-            failure = "environment"
-        elif code:
-            failure = "expected" if expected and expected in output and code > 0 else "unexpected"
+    command = request["testCommand"]
+    if not command.strip():
+        raise ValueError("Missing test command")
+    code, output = execute(command, root, directory / (stage + ".log"))
+    failure = test_failure(code, output, request.get("expectedFailure", "").strip(), baseline)
     static = lint(root, directory, request, baseline) if baseline or request.get("runStatic") else {}
     if snapshot() != tree:
         failure = "mutated"
