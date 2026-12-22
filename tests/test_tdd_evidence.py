@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.tdd_evidence import diagnostics
+from scripts.tdd_evidence import detect, diagnostics
 
 
 class EvidenceTests(unittest.TestCase):
@@ -66,9 +66,43 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["newWarnings"], 1)
         self.assertEqual(result["staticExit"], 1)
 
+    def test_detects_read_only_project_lint_and_rejects_compilation_as_red(self):
+        (self.root / "package.json").write_text('{"scripts":{"lint":"eslint . --fix"}}')
+        self.assertEqual(detect(self.root), "")
+        (self.root / "package.json").write_text('{"scripts":{"lint":"eslint ."}}')
+        self.assertIn("lint", detect(self.root))
+        self.run_stage("baseline", staticMode="off")
+        (self.root / "check.py").write_text("print('foo.cpp:5:7: error: expected 2')\\nexit(1)")
+        self.assertEqual(self.run_stage("red", expectedFailure="expected 2")["failure"], "environment")
+
     def test_distinct_nonexecution_and_mutation(self):
         self.assertEqual(self.run_stage("baseline")["staticStatus"], "not-run")
         self.assertEqual(self.run_stage("off", runStatic=True, staticMode="off")["staticStatus"], "off")
         self.assertEqual(self.run_stage("ci", runStatic=True, heavyCheck=True)["staticStatus"], "ci")
         (self.root / "check.py").write_text("open('unexpected', 'w').close()")
         self.assertEqual(self.run_stage("test")["failure"], "mutated")
+
+    def test_workflow_step_runs_collector_and_projects_metrics(self):
+        import shutil
+        from scripts.workflow_metrics import metrics
+        node = shutil.which("node")
+        if not node or int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 23:
+            self.skipTest("Node with TypeScript stripping required")
+        home = self.root.parent
+        state = home / ".agent-harness"
+        state.mkdir()
+        state.joinpath("state.json").write_text(json.dumps({
+            "python_bin": sys.executable, "repo_dir": str(Path(__file__).resolve().parents[1]),
+        }), encoding="utf-8")
+        (self.root / "calc.js").write_text("module.exports = 1")
+        (self.root / "check.js").write_text("require('./check.test')")
+        proc = subprocess.run([node, str(Path(__file__).with_name("tdd-runtime.mjs")), str(self.root)],
+                              env={**os.environ, "HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(home)},
+                              capture_output=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        record = metrics({"run": {"workflow": "autonomous-dev", "status": "completed", "result": result},
+                          "steps": []})
+        self.assertTrue(record["firstVerificationPassed"])
+        self.assertEqual(record["evidence"][1]["testFiles"], 1)
+        self.assertNotIn(str(home), json.dumps(record))

@@ -132,3 +132,34 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(review["verdict"], "revise")
         self.assertEqual(debug["findings"], 0)
         self.assertFalse(debug["rootCauseAddressed"])
+
+    def test_development_evidence_and_findings_are_projected_without_prose(self):
+        result = {
+            "firstVerificationPassed": False, "fixes": 1, "fallback": True, "recovery": "coupled_test",
+            "verificationGate": "major", "findings": [
+                {"severity": "minor", "category": "test_quality", "description": "private"},
+                {"severity": "major", "category": "behavior"}, {"category": "private"}],
+            "evidence": [{"stage": "tdd-refactor", "elapsedMs": 25, "exitCode": 1, "decision": "changed",
+                          "failure": "coupled_test", "rationale": "private", "testFiles": ["private"]},
+                         {"stage": "fix-green-1", "staticMode": "new-only", "staticStatus": "new",
+                          "newWarnings": 2, "exception": "private"}],
+        }
+        record = metrics({"run": {"workflow": "autonomous-dev", "status": "completed", "result": result},
+                          "steps": [{"kind": "agent", "name": "tdd-recovery"}]})
+        self.assertNotIn("private", json.dumps(record))
+        self.assertEqual(record["recoveriesStarted"], 1)
+        self.assertEqual(record["categoryCounts"]["test_quality"], 1)
+        self.assertEqual(record["severityCounts"]["major"], 1)
+        self.assertFalse(record["firstVerificationPassed"])
+        self.assertEqual(record["evidence"][0]["testFiles"], 1)
+        self.assertTrue(record["evidence"][1]["staticException"])
+
+    def test_stopped_gate_joins_journal_evidence_and_decision(self):
+        record = metrics({"run": {"workflow": "autonomous-dev", "status": "stopped"}, "steps": [
+            {"kind": "step", "name": "evidence-tdd-red", "result": json.dumps({
+                "stage": "tdd-red", "elapsedMs": 20, "failure": "expected", "directory": "private"})},
+            {"kind": "step", "name": "decision-tdd-red",
+             "result": {"stage": "tdd-red", "failure": "red", "decision": "private"}},
+        ]})
+        self.assertEqual(record["evidence"], [{"stage": "tdd-red", "elapsedMs": 20, "failure": "red"}])
+        self.assertNotIn("private", json.dumps(record))

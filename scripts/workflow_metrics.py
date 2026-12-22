@@ -21,7 +21,7 @@ PROFILE = {
 STAGES = (
     "triage", "interview-turn", "save-confirmed-intent", "plan", "design-review",
     "reconcile-gap", "preserve-intent", "apply-deferred", "incorporate-gap", "revise-plan",
-    "tdd-red", "tdd-green-fallback", "tdd-green", "tdd-refactor", "fix-red", "fix-green",
+    "tdd-red", "tdd-green-fallback", "tdd-green", "tdd-refactor", "tdd-recovery", "fix-red", "fix-green",
     "diagnose", "depth-audit", "experiment", "apply-fix", "verify-fix", "verify", "review", "synthesize",
 )
 
@@ -78,6 +78,86 @@ def agent_metrics(step):
     return row
 
 
+CATEGORIES = {"behavior", "structure", "static", "test_quality"}
+SEVERITIES = {"blocker", "major", "minor"}
+FAILURES = {"environment", "implementation", "coupled_test", "unknown", "unexpected", "agent",
+            "scope", "decision", "report", "red", "mutated", "collector", "test-evidence"}
+DECISIONS = {"changed", "no_change", "deferred", "expected", "characterization", "already_satisfied"}
+STATIC = {"off", "ci", "not-run", "baseline", "error", "no-baseline", "new", "clean"}
+
+
+def journal(report):
+    rows = {}
+    for step in report["steps"]:
+        if not step.get("name", "").startswith(("evidence-", "decision-")):
+            continue
+        value = step.get("result")
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                continue
+        if isinstance(value, dict) and isinstance(value.get("stage"), str):
+            rows.setdefault(value["stage"], {}).update(value)
+    return list(rows.values())
+
+
+def observation(row):
+    name = row.get("stage")
+    if not isinstance(name, str):
+        return {}
+    stage = next((s for s in ("baseline", *STAGES) if name == s or name.startswith(s + "-")), None)
+    data = {"stage": stage}
+    for field in ("elapsedMs", "exitCode", "newWarnings", "staticExit", "passedTests", "failedTests"):
+        if type(row.get(field)) is int:
+            data[field] = row[field]
+    for field in ("testFiles", "changedFiles"):
+        if isinstance(row.get(field), list):
+            data[field] = len(row[field])
+    for field in ("addedSkip", "deletedTest", "removedAssertion"):
+        if type(row.get(field)) is bool:
+            data[field] = row[field]
+    for field, choices in (("failure", FAILURES), ("cause", FAILURES), ("decision", DECISIONS),
+                           ("staticMode", {"off", "new-only", "report"}), ("staticStatus", STATIC)):
+        if allowed(row.get(field), choices):
+            data[field] = row[field]
+    if row.get("exception"):
+        data["staticException"] = True
+    return data
+
+
+def development_metrics(report, result, agents):
+    result = result if isinstance(result, dict) else {}
+    rows = result.get("evidence")
+    if not isinstance(rows, list):
+        rows = journal(report)
+    checks = [observation(row) for row in rows if isinstance(row, dict)]
+    record = {"evidence": checks}
+    if type(result.get("firstVerificationPassed")) is bool:
+        record["firstVerificationPassed"] = result["firstVerificationPassed"]
+    if type(result.get("fixes")) is int:
+        record["fixes"] = result["fixes"]
+    if type(result.get("fallback")) is bool:
+        record["fallback"] = result["fallback"]
+    for field, choices in (("verificationGate", SEVERITIES), ("recovery", {"none", "implementation", "coupled_test"})):
+        if allowed(result.get(field), choices):
+            record[field] = result[field]
+    record["recoveriesStarted"] = sum(a["stage"] == "tdd-recovery" for a in agents)
+    findings = result.get("findings")
+    if not isinstance(findings, list):
+        findings = []
+        for step in report["steps"]:
+            value = step.get("result")
+            if step["kind"] == "agent" and isinstance(value, dict) and isinstance(value.get("findings"), list):
+                findings.extend(value["findings"])
+    for key, choices in (("category", CATEGORIES), ("severity", SEVERITIES)):
+        record[key + "Counts"] = {
+            value: sum(isinstance(f, dict) and f.get(key) == value for f in findings)
+            for value in sorted(choices)
+        }
+    return record
+
+
 def metrics(report):
     run = report["run"]
     result = run.get("result")
@@ -94,6 +174,8 @@ def metrics(report):
         "fallbacksStarted": sum(a["stage"] == "tdd-green-fallback" for a in agents),
         "agents": agents,
     }
+    if record["workflow"] == "autonomous-dev":
+        record.update(development_metrics(report, result, agents))
     if record["workflow"] == "root-cause-fix":
         result = result if isinstance(result, dict) else {}
         record["diagnosisState"] = allowed(result.get("diagnosisState"), {"confirmed", "blocked", "inconclusive"})
