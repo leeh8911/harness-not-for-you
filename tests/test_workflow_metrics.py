@@ -132,3 +132,55 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(review["verdict"], "revise")
         self.assertEqual(debug["findings"], 0)
         self.assertFalse(debug["rootCauseAddressed"])
+
+    def test_development_evidence_and_findings_are_projected_without_prose(self):
+        result = {
+            "firstVerificationPassed": False, "fixes": 1, "fallback": True, "recovery": "coupled_test",
+            "verificationGate": "major", "findings": [
+                {"severity": "minor", "category": "test_quality", "description": "private"},
+                {"severity": "major", "category": "behavior"}, {"category": "private"}],
+            "evidence": [{"stage": "tdd-refactor", "elapsedMs": 25, "exitCode": 1, "decision": "changed",
+                          "failure": "coupled_test", "rationale": "private", "testFiles": ["private"],
+                          "buildFailed": True, "declarationFiles": ["private"]},
+                         {"stage": "fix-green-1", "staticMode": "new-only", "staticStatus": "new",
+                          "newWarnings": 2, "exception": "private"},
+                         {"stage": "fix-green-2", "staticStatus": "unparsed"}],
+        }
+        record = metrics({"run": {"workflow": "autonomous-dev", "status": "completed", "result": result},
+                          "steps": [{"kind": "agent", "name": "tdd-recovery"}]})
+        self.assertNotIn("private", json.dumps(record))
+        self.assertEqual(record["recoveriesStarted"], 1)
+        self.assertEqual(record["categoryCounts"]["test_quality"], 1)
+        self.assertEqual(record["severityCounts"]["major"], 1)
+        self.assertFalse(record["firstVerificationPassed"])
+        self.assertEqual(record["evidence"][0]["testFiles"], 1)
+        self.assertTrue(record["evidence"][0]["buildFailed"])
+        self.assertEqual(record["evidence"][0]["declarationFiles"], 1)
+        self.assertTrue(record["evidence"][1]["staticException"])
+        self.assertEqual(record["evidence"][2]["staticStatus"], "unparsed")
+
+    def test_stopped_gate_joins_journal_evidence_and_decision(self):
+        record = metrics({"run": {"workflow": "autonomous-dev", "status": "stopped"}, "steps": [
+            {"kind": "step", "name": "evidence-tdd-red", "result": json.dumps({
+                "stage": "tdd-red", "elapsedMs": 20, "failure": "expected", "directory": "private"})},
+            {"kind": "step", "name": "decision-tdd-red",
+             "result": {"stage": "tdd-red", "failure": "red", "decision": "private"}},
+        ]})
+        self.assertEqual(record["evidence"], [{"stage": "tdd-red", "elapsedMs": 20, "failure": "red"}])
+        self.assertNotIn("private", json.dumps(record))
+
+    def test_in_thread_cli_accepts_one_receipt_or_a_sequence_without_copying_raw_fields(self):
+        row = {"stage": "fix-red-1", "testFiles": ["private"], "registrationFiles": ["private"],
+               "directory": "private", "elapsedMs": 24, "exitCode": 1, "failure": "expected"}
+        rows = [row, {"stage": "fix-green-1"}, {"stage": "fix-red-2"}, {"stage": "tdd-recovery"}]
+        script = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "workflow_metrics.py"
+        for payload in [row, rows, {"evidence": rows, "firstVerificationPassed": False}]:
+            proc = subprocess.run([sys.executable, str(script)], input=json.dumps(payload),
+                                  text=True, capture_output=True, check=True)
+            self.assertNotIn("private", proc.stdout)
+            record = json.loads(proc.stdout)
+            self.assertEqual(record["mode"], "in-thread")
+            self.assertEqual(record["fixRoundsStarted"], 1 if payload is row else 2)
+            self.assertEqual(record["evidence"][0]["registrationFiles"], 1)
+            self.assertEqual(record["evidence"][0]["elapsedMs"], 24)
+            self.assertNotIn("outcome", record)
