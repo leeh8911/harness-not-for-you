@@ -1124,3 +1124,44 @@ test("test consolidation requires an actual surviving changed test and an explan
     else assert.match(run.current.name, /scope/);
   }
 });
+
+test("coverage and consolidation share one test repair with the same evidence checks", () => {
+  for (const kept of [true, false]) {
+    const files = kept ? ["old.test.ts", "merged.test.ts"] : ["old.test.ts"];
+    const run = verifyRun({ observations: { "fix-red-1": {
+      changedFiles: files, testFiles: files, deletedTest: true, deletedTestFiles: ["old.test.ts"],
+      exitCode: 0, failure: null,
+    } } });
+    run.send("verify-astra-0", findings("test_quality", "major", { scenariosMissingOrFailed: ["empty input"] }));
+    run.send("fix-red-sonnet-1", phaseWith({
+      redKind: "already_satisfied", passedTests: 1, failedTests: 0,
+      evidence: "empty input and both previous cases now run in merged.test.ts",
+    }));
+    if (!kept) {
+      assert.match(run.current.name, /scope/);
+      continue;
+    }
+    run.send("verify-astra-1", verification());
+    assert.equal(run.current.fixes, 1);
+  }
+});
+
+test("an unreproduced behavior leaves actionable structural and static repairs in scope", () => {
+  for (const category of ["structure", "static"]) {
+    const run = verifyRun({ observations: { "fix-red-1": { failure: null, exitCode: 0 } } });
+    const report = findings("behavior");
+    report.value.findings[0].description = "unconfirmed behavior";
+    report.value.findings.push({ category, severity: "major", description: "actionable repair" });
+    run.send("verify-astra-0", report);
+    run.send("fix-red-sonnet-1", phaseWith({ redKind: "already_satisfied", failedTests: 0, passedTests: 3 }));
+    assert.equal(run.current.name, "fix-green-1");
+    assert.match(run.current.options.brief, /actionable repair/);
+    assert.doesNotMatch(run.current.options.brief, /unconfirmed behavior/);
+    run.send("fix-green-1", phaseWith({ passedTests: 3 }));
+    run.send("verify-astra-1", verification());
+    run.send("verification-unresolved", reply("accept"));
+    assert.equal(run.current.status, "accepted-with-findings");
+    assert.equal(run.current.roundsUsed, 2);
+    assert.equal(run.current.fixes, 1);
+  }
+});

@@ -82,7 +82,7 @@ Mode A와 B 모두 `~/.agent-harness/state.json`의 `python_bin`으로 `repo_dir
    ```json
    {"stage":"baseline","worktreePath":"/project","testCommand":"python -m unittest","staticMode":"report"}
    ```
-2. 기준선에서 같은 테스트를 실행한다. 기존 실패(`preexisting`)나 환경·빌드 오류가 있으면 먼저 원인을 보고하고 중단한다. 테스트가 아직 없는 경우(`empty`)는 기준선에만 허용한다. 이후 단계마다 같은 설정으로 실행하되 직전 출력의 `directory`와 `tree`를 입력에 추가한다. `stage`는 `tdd-red`, `tdd-green`, `tdd-green-fallback`, `tdd-refactor`, `tdd-recovery`, `verify-0`, `fix-red-1`, `fix-green-1`처럼 구분한다. `testFiles`에는 테스트 전용 파일 경로를 누적한다. 최초 RED와 회귀 테스트 RED에서 공유 CMakeLists.txt에 추가한 `ament_add_gtest`, `add_test` 등의 테스트 등록은 `registrationFiles`로 따로 확인한다. 다른 빌드 변경이 섞이면 중단한다. RED에는 예상한 단언 실패의 고유한 출력 한 줄을 `expectedFailure`에 넣는다. 리팩터링과 복구, 결함 수정 완료 시 `runStatic: true`를 추가한다.
+2. 기준선에서 같은 테스트를 실행한다. 기존 실패(`preexisting`)나 환경·빌드 오류가 있으면 먼저 원인을 보고하고 중단한다. 테스트가 아직 없는 경우(`empty`)는 기준선에만 허용한다. 이후 단계마다 같은 설정으로 실행하되 직전 출력의 `directory`와 `tree`를 입력에 추가한다. `stage`는 `tdd-red`, `tdd-green`, `tdd-green-fallback`, `tdd-refactor`, `tdd-recovery`, `verify-0`, `fix-red-1`, `fix-green-1`처럼 구분한다. `testFiles`에는 테스트 전용 파일 경로를 누적한다. 최초 RED와 회귀 테스트 RED에서 공유 CMakeLists.txt에서 `BUILD_TESTING` 블록, `ament_add_gtest`나 `add_executable`과 `gtest_discover_tests`를 통한 테스트 등록, 새 테스트 타깃에 연결한 라이브러리와 의존성은 `registrationFiles`로 따로 확인한다. 다른 빌드 변경이 섞이면 중단한다. RED에는 예상한 단언 실패의 고유한 출력 한 줄을 `expectedFailure`에 넣는다. 리팩터링과 복구, 결함 수정 완료 시 `runStatic: true`를 추가한다.
 3. 각 단계의 실제 종료 코드, 변경 파일, 테스트 변경, 경과 시간, 실패 원인과 판단 근거를 기록한다. 임시 디렉터리에 단계별 로그와 diff가 남는다. 원문과 경로는 평가용 지표에 복사하지 않는다. 수집 실패나 검사 중 파일 변경이 있으면 중단한다. 테스트 건너뛰기·검사 범위 축소·검증 약화를 허용하지 않는다. 중복 테스트 파일을 통합할 때만 삭제를 허용하고, 실제로 변경된 대상 테스트의 경로와 전후 검출력이 같은 근거를 대조한다. 단언 삭제 신호가 있으면 변경 전후의 검출력을 대조한다.
 4. 기본 `staticMode=report`에서는 빠른 정적 검사 결과를 보고한다. 프로젝트에 설정된 Ruff 또는 npm의 ESLint·Biome lint 명령을 탐지한다. 필요한 경우 `staticCommand`로 읽기 전용 명령을 지정한다. 같은 명령의 기준선과 파일·규칙·메시지별 경고 수를 비교한다. `new-only`에서 새 경고나 비교 불가 상태는 수정하거나 사용자가 사유를 명시해 예외를 승인할 때까지 차단한다. `off`는 비활성화, `heavyCheck: true`는 CI에서 실행할 항목으로 기록한다. CI 실행이나 통과를 추정하지 않는다. 미탐지, 실행 오류, 기준선 부재도 구분한다.
 
@@ -102,7 +102,7 @@ Mode A와 B 모두 `~/.agent-harness/state.json`의 `python_bin`으로 `repo_dir
 
 ### Stage 4 — TDD Fix Loop
 
-기본 수정 한도는 2회다. 동작 결함이면 Sonnet이 먼저 회귀 테스트로 실패를 재현한다. 검증이 누락되면 같은 회차의 RED에서 테스트를 보강한다. 의도한 단언 실패가 드러나면 그 회차의 GREEN에서 코드만 수정한다. 보강한 테스트가 바로 통과하면 근거를 기록하고 재검증한다. 보고된 동작 결함을 재현하지 못했다면 사용자에게 지적을 남기고 수락할지 묻는다. 구조·정적 결함은 기존 테스트를 재실행하고 테스트 품질 결함은 테스트 자체를 교정한다. 검출력이 유지된다는 근거가 있으면 중복 테스트를 통합할 수 있다. 첫 수정은 GREEN 담당자, 두 번째부터 Opus가 맡는다. 수정 후 다시 검증한다. 별도의 리팩터링 호출이나 추가 반복을 하지 않는다. 미해결 지적을 사용자가 수락한 경우와 검증 통과를 구분한다. 검증 결과는 `scripts/workflow_metrics.py`의 표준 입력으로 전달한다.
+기본 수정 한도는 2회다. 동작 결함이면 Sonnet이 먼저 회귀 테스트로 실패를 재현한다. 검증이 누락되면 같은 회차의 RED에서 테스트를 보강한다. 의도한 단언 실패가 드러나면 그 회차의 GREEN에서 코드만 수정한다. 보강한 테스트가 바로 통과하면 근거를 기록하고 재검증한다. 보고된 동작 결함을 재현하지 못했더라도 함께 확인한 구조·정적 결함은 같은 회차에서 수정하고 재검증한다. 재현되지 않은 지적을 남기고 수락할지는 사용자에게 묻는다. 구조·정적 결함은 기존 테스트를 재실행하고 테스트 품질 결함은 테스트 자체를 교정한다. 테스트 품질 지적을 고칠 때 검출력이 유지된다는 근거가 있으면 중복 테스트를 통합할 수 있다. 누락 시나리오를 보강하는 RED에도 이 기준을 적용한다. 첫 수정은 GREEN 담당자, 두 번째부터 Opus가 맡는다. 수정 후 다시 검증한다. 별도의 리팩터링 호출이나 추가 반복을 하지 않는다. 미해결 지적을 사용자가 수락한 경우와 검증 통과를 구분한다. 검증 결과는 `scripts/workflow_metrics.py`의 표준 입력으로 전달한다.
 
 - Mode A에서는 수집기 출력 한 건 또는 단계 순서대로 모은 JSON 배열을 입력한다. 최초 검증 통과, 수정 횟수와 지적까지 집계하려면 `evidence`에 배열을 넣고 확인된 `firstVerificationPassed`, `fixes`, `findings`(각 항목의 `category`와 `severity`), `recovery`를 함께 담은 JSON 객체를 입력한다. 수집기의 시간은 검사에 걸린 시간이다.
 - Mode B에서는 `t3 workflow show RUN --json` 보고서를 입력한다. 단계별 시간은 작업과 검사를 모두 포함한다.
