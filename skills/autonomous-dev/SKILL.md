@@ -57,7 +57,11 @@ If detailed design conflicts with an agreed goal or exclusion, identify the conf
 - 난도를 지정하지 않았다면 단순 정리를 제외한 모듈 간 변경, 해석이 갈리는 설계, 새 제약이 있는 작업의 난도를 최소 `complex`로 분류한다.
 - **Follow the `design-gap-check` skill protocol in full** (4-way decision record, `Producer -> Transform -> Override -> Consumer` trace, Newly Stopped Cases, and 3-tier resolution).
 
+- 현재 유스케이스를 충분히 검증하는 최소 테스트와 근거를 제시한다. 기존 테스트를 재사용하고 시나리오마다 테스트를 만들거나 개수를 늘리지 않는다.
+
 ### Stage 1B — Mandatory Independent Design Review & Intent-Gap Gate (read-only; Claude / Gemini)
+검토자는 테스트 전략의 누락, 중복과 구현 결합을 확인하고 수정 사항을 계획에 반영한다.
+
 **Hard Rule**: Every design MUST be reviewed by at least one independent **Claude (`claudeOpus`) or Gemini (`geminiNeon`)** reviewer from a provider different from the planner (can be overridden via `designReview: "claude" | "gemini" | "both"`).
 - When planner is **Codex (`codexSol` / `codexAstra`)**:
   - `standard + local + clear` -> **`Claude Opus 5.5`** reviews architecture, scenarios, and intent gaps.
@@ -69,16 +73,32 @@ If detailed design conflicts with an agreed goal or exclusion, identify the conf
 - When planner is overridden to **`geminiNeon`** -> **`Claude Opus 5.5`** MUST review.
 - Reconcile all reviewer findings into `FinalPlan` without suppressing material issues, resolve any Tier-1 blocking questions with the user, and confirm plan approval before editing code (unless auto-approved).
 
-### Stage 2 — Strict TDD (`Red -> Green -> Refactor`)
-Every phase executes `testCommand` and records real pass/fail counts.
-- 위험도와 난도가 모두 `standard`이면 단일 스레드에서 진행한다. 단일 모듈은 Sonnet, 여러 모듈은 Neon이 담당하며 GREEN 실패 시 상대 모델이 한 번 인계받는다.
-- 고위험이거나 난도가 `complex` 이상이면 Sonnet이 실패하는 테스트를 작성하고 Astra가 구현한다. GREEN 실패 시 Opus가 인계받는다. Sonnet이 리팩터링하고 테스트를 다시 실행한다.
+### Stage 2 — Strict TDD
 
-### Stage 3 — Independent Cross-Verification (read-only, non-overlapping provider)
-**Hard Rule**: Never let the GREEN implementer verify its own code.
-- 매 회차마다 현재 GREEN 담당자의 제공자를 제외하고 과거 GREEN 시도에도 참여하지 않은 계열을 우선한다. 조건이 같으면 Astra, Neon, Opus 순이다. 일반 위험은 한 명, 고위험은 두 명을 새 스레드에 배정한다.
-- 검증자에게는 사용자 요구사항과 확정 답변(질문의 번호별 선택지 포함), 사용자가 지정한 `offlineCheck`·`completionCriteria`, `testCommand`, 변경 파일 경로만 전달한다. 설계 요약·아키텍처 결정·가정·계획 단계의 시나리오와 완료 기준, 구현자의 요약과 통과 보고는 전달하지 않는다.
-- 검증자는 `git diff`를 직접 읽고 `testCommand`와 관련 빌드·정적 검사를 실행한 뒤, 요구사항에서 시나리오를 스스로 도출해 엣지 케이스·회귀·누락을 반증하듯 찾는다. 단위·좌표·시간 기준도 확인한다.
+Mode A와 B 모두 `~/.agent-harness/state.json`의 `python_bin`으로 `repo_dir/scripts/tdd_evidence.py`를 실행한다. Mode A에서는 오케스트레이터가 직접 호출하고 Mode B에서는 워크플로우의 `step`에서 호출한다. 사용자 지정 명령을 우선하고 없으면 계획에서 확인한 저장소의 기존 명령을 사용한다. 테스트는 대상 호스트의 기본 명령 셸에서 실행할 수 있어야 한다.
 
-### Stage 4 — TDD Fix Loop (2 rounds by default)
-검증에서 실패나 차단 결함이 나오면 Sonnet이 회귀 테스트를 먼저 작성한다. 첫 수정은 직전 GREEN 담당자가 수행하며 두 번째 수정부터 Opus가 맡는다. 테스트를 약화하지 말고 매번 검증자를 다시 선정한다. 기본 수정 횟수는 2회다. 미해결 항목은 사용자에게 알리고, 지적을 안고 수락한 결과와 검증 통과를 구분한다. 기존 실행 기록에서 대체 구현과 검증 후 재작업을 구분해 집계한다.
+1. 수정 전에 Git 루트에서 아래와 같은 JSON을 표준 입력으로 전달한다. `worktreePath`에는 `git rev-parse --show-toplevel`의 실제 절대 경로를 넣는다.
+   ```json
+   {"stage":"baseline","worktreePath":"/project","testCommand":"python -m unittest","staticMode":"report"}
+   ```
+2. 이후 단계마다 같은 설정으로 실행하되 직전 출력의 `directory`와 `tree`를 입력에 추가한다. `stage`는 `tdd-red`, `tdd-green`, `tdd-green-fallback`, `tdd-refactor`, `tdd-recovery`, `verify-0`, `fix-red-1`, `fix-green-1`처럼 구분한다. `testFiles`에 계획과 이전 검사에서 식별한 테스트 경로를 누적한다. RED에는 예상한 단언 실패의 고유한 출력 한 줄을 `expectedFailure`에 넣는다. 리팩터링과 복구, 결함 수정 완료 시 `runStatic: true`를 추가한다.
+3. 각 단계의 실제 종료 코드, 변경 파일, 테스트 변경, 경과 시간, 실패 원인과 판단 근거를 기록한다. 임시 디렉터리에 단계별 로그와 diff가 남는다. 원문과 경로는 평가용 지표에 복사하지 않는다. 수집 실패나 검사 중 파일 변경이 있으면 중단한다. 테스트 삭제·건너뛰기·검사 범위 축소·검증 약화를 허용하지 않는다. 단언 삭제 신호가 있으면 변경 전후의 검출력을 대조한다.
+4. 기본 `staticMode=report`에서는 빠른 정적 검사 결과를 보고한다. 프로젝트에 설정된 Ruff 또는 npm의 ESLint·Biome lint 명령을 탐지한다. 필요한 경우 `staticCommand`로 읽기 전용 명령을 지정한다. 같은 명령의 기준선과 파일·규칙·메시지별 경고 수를 비교한다. `new-only`에서 새 경고나 비교 불가 상태는 수정하거나 사용자가 사유를 명시해 예외를 승인할 때까지 차단한다. `off`는 비활성화, `heavyCheck: true`는 CI에서 실행할 항목으로 기록한다. CI 실행이나 통과를 추정하지 않는다. 미탐지, 실행 오류, 기준선 부재도 구분한다.
+
+위험도와 난도가 모두 `standard`이면 단일 모듈은 Sonnet, 여러 모듈은 Neon이 같은 스레드에서 담당한다. 나머지는 Sonnet이 RED와 리팩터링을, Astra가 GREEN을 담당한다.
+
+- RED에서는 공개 계약에 필요한 최소 테스트를 작성한다. 의도한 단언 실패가 실제 로그에 있는지 확인한다. 환경·컴파일 오류는 중단한다. 특성화(`characterization`)나 이미 충족된 동작(`already_satisfied`)은 실행에 성공하고 구체적인 근거가 있을 때만 인정한다.
+- GREEN에서는 프로덕션 코드만 수정한다. 실패하면 일반 경로에서는 상대 모델, 나머지는 Opus가 한 번 인계받는다. 환경 오류나 테스트 약화는 인계로 넘기지 않는다. 폴백도 실패하면 중단한다.
+- REFACTOR에서는 공개 동작을 보존하고 `refactorGoals`를 참고해 중복, 이름, 불필요한 분기와 추상화를 검토한다. `changed`, `no_change`, `deferred` 중 하나와 근거를 남긴다. 실패하면 한 번만 복구한다. 구현 회귀는 코드만 수정한다. 내부 구현에 결합된 테스트는 공개 계약과 검증 강도를 유지하면서 테스트만 수정하고 변경 근거와 diff를 보존한다. 원인이 불명확하거나 복구가 실패하면 중단한다.
+- GREEN, 폴백, 리팩터링, 복구, 결함 수정의 성공 조건은 동일하다. 같은 명령에서 실제 종료 코드가 0이고 실행한 테스트가 있으며 실패가 없어야 한다. 보고와 실행 결과가 다르면 통과로 처리하지 않는다.
+
+### Stage 3 — Independent Cross-Verification
+
+- 테스트, 구현, 리팩터링, 복구 및 수정 작성자의 제공자를 매회 제외한다. 실패한 시도의 변경도 포함한다. 일반 위험은 한 명, 고위험은 가능하면 두 명을 새 스레드에 배정한다. 한 계열만 남으면 그 사실을 보고하고 한 명이 전체를 검토한다. 독립 검증자가 없으면 중단한다.
+- 사용자 요구사항, 확정 답변과 선택지, 사용자가 지정한 `offlineCheck`·`completionCriteria`, 테스트 명령, 실제 변경 경로와 diff, 테스트 변경 근거만 전달한다. 설계자의 시나리오·가정·결론과 작성자의 통과 보고, 판정 임계값은 가린다.
+- 모든 검증자는 실제 변경분을 읽고 테스트와 관련 빌드·빠른 정적 검사를 실행한다. 요구사항에서 시나리오를 직접 도출해 누락, 회귀, 경계조건, 단위·좌표·시간을 확인한다. 테스트 약화·모킹·내부 구현 결합과 코드 중복·이름·분기·추상화도 검토한다.
+- 오케스트레이터가 테스트와 시나리오의 누락·실패를 직접 판정한다. 지적은 `behavior`, `structure`, `static`, `test_quality`로 분류한다. `verificationGate`는 `blocker`, `major`(기본), `minor` 중 선택하며 해당 심각도 이상은 차단한다. 통과해도 모든 회차의 지적을 보존한다.
+
+### Stage 4 — TDD Fix Loop
+
+기본 수정 한도는 2회다. 동작 결함이면 Sonnet이 먼저 회귀 테스트로 실패를 재현한다. 구조·정적 결함은 기존 테스트를 재실행하고, 테스트 품질 결함은 테스트 자체를 교정한다. 첫 수정은 GREEN 담당자, 두 번째부터 Opus가 맡는다. 수정 후 다시 검증한다. 별도의 리팩터링 호출이나 추가 반복을 하지 않는다. 미해결 지적을 사용자가 수락한 경우와 검증 통과를 구분한다. `scripts/workflow_metrics.py`로 단계별 시간과 실패 원인, 테스트 변경, 폴백과 복구, 정적 결과, 최초 검증 통과 여부, 분류·심각도별 지적과 수정 횟수를 집계한다.

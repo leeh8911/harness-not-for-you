@@ -15,7 +15,8 @@ INFRA = re.compile(
     r"ModuleNotFoundError|ImportError|SyntaxError|TypeError: Cannot find module|Cannot find module |"
     r"command not found|is not recognized as|no tests (ran|found|collected)|Ran 0 tests|"
     r"compilation (failed|error)|error (TS\d+|CS\d+|C\d+):|fatal error:|error: cannot find symbol|"
-    r"error during collection|failed to compile|build failed|permission denied", re.I)
+    r"^.+:\d+(?::\d+)?: error:|^error\[E\d+\]:|^error: could not compile|^# tests 0\b|"
+    r"error during collection|failed to compile|build failed|permission denied", re.I | re.M)
 SKIP = re.compile(r"(?i)(?:[.@]\s*(?:skip\w*|xfail|Disabled|Ignore|todo|only)\b|\b(?:skip\w*|xfail|xdescribe|xit)\s*\()")
 ASSERTION = re.compile(r"\b(assert\w*|expect|require|CHECK\w*|ASSERT\w*|EXPECT\w*)\b")
 
@@ -25,7 +26,7 @@ def detect(root):
     if package.exists():
         scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
         if "lint" in scripts and re.match(r"^(eslint|biome (lint|check))\b", scripts["lint"]):
-            if not re.search(r"--(fix|write|apply)\b", scripts["lint"]):
+            if not re.search(r"--(fix|write|apply)\b|[;&|\x60<>]", scripts["lint"]):
                 return "npm run --silent lint"
     project = root / "pyproject.toml"
     if (any((root / f).exists() for f in ("ruff.toml", ".ruff.toml")) or
@@ -94,7 +95,10 @@ def collect(request):
     stage = request["stage"]
     if not re.fullmatch(r"[a-z0-9-]+", stage):
         raise ValueError("Invalid stage")
-    root = Path(request["worktreePath"]).resolve(strict=True)
+    root = Path(request["worktreePath"])
+    if not root.is_absolute():
+        raise ValueError("Expected absolute worktree path")
+    root = root.resolve(strict=True)
     baseline = stage == "baseline"
     directory = Path(tempfile.mkdtemp(prefix="tdd-")) if baseline else Path(request["directory"])
     env = os.environ.copy()
@@ -143,7 +147,7 @@ def collect(request):
         if INFRA.search(output) or code in (126, 127, 9009):
             failure = "environment"
         elif code:
-            failure = "expected" if expected and expected in output else "unexpected"
+            failure = "expected" if expected and expected in output and code > 0 else "unexpected"
     static = lint(root, directory, request, baseline) if baseline or request.get("runStatic") else {}
     if snapshot() != tree:
         failure = "mutated"
