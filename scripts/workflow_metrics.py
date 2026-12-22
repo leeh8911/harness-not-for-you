@@ -83,7 +83,7 @@ SEVERITIES = {"blocker", "major", "minor"}
 FAILURES = {"environment", "implementation", "coupled_test", "unknown", "unexpected", "agent",
             "scope", "decision", "report", "red", "empty", "build", "preexisting", "mutated", "collector", "test-evidence"}
 DECISIONS = {"changed", "no_change", "deferred", "expected", "characterization", "already_satisfied"}
-STATIC = {"off", "ci", "not-run", "baseline", "error", "no-baseline", "new", "clean"}
+STATIC = {"off", "ci", "not-run", "baseline", "error", "unparsed", "no-baseline", "new", "clean"}
 
 
 def journal(report):

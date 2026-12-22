@@ -1280,7 +1280,7 @@ const runDevelopmentPass = Effect.fn(
         (!r.scenariosVerified.some(s => s.trim()) && !r.scenariosMissingOrFailed.length && !r.scenariosFailed?.length) ||
         ((!r.unitTestsPassed || (!r.passed && !r.findings.length)) && !r.scenariosFailed?.length &&
           !missingCoverage(r) && !r.findings.some(f => blocking.includes(f))));
-      let staticBlocked = current.staticMode === "new-only" && ["new", "error", "no-baseline", "not-run"].includes(current.staticStatus ?? "");
+      let staticBlocked = current.staticMode === "new-only" && ["new", "error", "unparsed", "no-baseline", "not-run"].includes(current.staticStatus ?? "");
       if (staticBlocked) {
         const answer = yield* ask("static-exception-" + round, {
           kind: "static_exception", title: "정적 검사 결과를 확인해 주세요. 예외를 허용하려면 사유를 적어 주세요.",

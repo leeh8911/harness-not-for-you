@@ -143,7 +143,8 @@ class TestMetrics(unittest.TestCase):
                           "failure": "coupled_test", "rationale": "private", "testFiles": ["private"],
                           "buildFailed": True, "declarationFiles": ["private"]},
                          {"stage": "fix-green-1", "staticMode": "new-only", "staticStatus": "new",
-                          "newWarnings": 2, "exception": "private"}],
+                          "newWarnings": 2, "exception": "private"},
+                         {"stage": "fix-green-2", "staticStatus": "unparsed"}],
         }
         record = metrics({"run": {"workflow": "autonomous-dev", "status": "completed", "result": result},
                           "steps": [{"kind": "agent", "name": "tdd-recovery"}]})
@@ -156,6 +157,7 @@ class TestMetrics(unittest.TestCase):
         self.assertTrue(record["evidence"][0]["buildFailed"])
         self.assertEqual(record["evidence"][0]["declarationFiles"], 1)
         self.assertTrue(record["evidence"][1]["staticException"])
+        self.assertEqual(record["evidence"][2]["staticStatus"], "unparsed")
 
     def test_stopped_gate_joins_journal_evidence_and_decision(self):
         record = metrics({"run": {"workflow": "autonomous-dev", "status": "stopped"}, "steps": [

@@ -41,8 +41,14 @@ def environment_error(line):
 
 def execution_failure(output):
     location = False
+    caret = False
     for raw in output.splitlines():
-        line = raw.strip()
+        # Node separates the caret and SyntaxError with a blank line. Its TAP
+        # reporter also prefixes each diagnostic line with a comment marker.
+        line = raw.strip().removeprefix("# ").strip()
+        if not line and caret:
+            continue
+        caret = location and line.startswith("^")
         if environment_error(line):
             return "environment"
         if BUILD.match(line):
@@ -80,6 +86,7 @@ def empty_suite(output):
 
 
 SKIP = re.compile(
+    r"\braise\s+(?:unittest\.)?SkipTest\b|"
     r"@(?:unittest\.)?(?:expectedFailure|skip(?:If|Unless)?|Disabled|Ignore)\b|"
     r"\bpytest\.mark\.(?:skip(?:if)?|xfail)\b|\b(?:t|b|tb)\.Skip(?:Now|f)?\s*\(|"
     r"\b(?:(?:self|cls)\.skipTest|(?:unittest\.)?SkipTest|pytest\.(?:skip|xfail)|this\.skip)\s*\(|"
@@ -191,12 +198,26 @@ BIOME = re.compile(r"^(.+?)\s+((?:lint|assist|parse|format)(?:/\S+)?)(?:\s+FIXAB
 STYLISH = re.compile(r"^\d+:\d+\s+((?:warning|error)\s+.+)$", re.I)
 
 
+CLEAN_SUMMARY = re.compile(
+    r"All checks passed!|Success: no issues found in \d+ source files?|"
+    r"Checked \d+ files? in [\d.]+(?:µs|μs|us|ms|s)\. No fixes applied\.|"
+    r"Your code has been rated at [\d.]+/10.*")
+DIAGNOSTIC_DETAIL = re.compile(
+    r"Found \d+ (?:errors?|warnings?)\b|(?:\[\*\] )?\d+ (?:fixable|unsafe fix)|"
+    r"\*+ Module |✖ \d+ problems?|(?:\d+ errors? and )?\d+ warnings? potentially fixable|"
+    r"(?:check|lint|format) ━+")
+
+
 def diagnostics(output):
     # Project only diagnostics. Summaries, ratings, fixes and source frames
     # have no diagnostic location or rule and must not affect the multiset.
     source = ""
     messages = []
     header = None
+    biome = False
+    source_pending = False
+    summary = False
+    detail = False
     for raw in ANSI.sub("", output).splitlines():
         line = raw.strip()
         if not line:
@@ -207,16 +228,30 @@ def diagnostics(output):
             continue
         header = BIOME.fullmatch(line)
         if header:
+            biome = True
             file = re.sub(r":\d+:\d+$", "", header[1])
             messages.append(f"{file} {header[2]}")
         elif match := LOCATION.match(line):
             messages.append(f"{match[1]}: {match[2]}")
         elif match := STYLISH.match(line):
+            source_pending = False
             messages.append(source + " " + " ".join(match[1].split()))
         elif re.match(r"^(\w:)?[/\\].*\.\w+$", line):
-            source = line
+            if source_pending:
+                return None
+            source, source_pending = line, True
         elif re.match(r"^(?:warning|error|fatal error)(?:\[[^\]]+\])?: ", line, re.I):
             messages.append(line)
+        elif CLEAN_SUMMARY.fullmatch(line):
+            summary = True
+        elif DIAGNOSTIC_DETAIL.match(line):
+            detail = True
+        elif re.fullmatch("-+", line) or (biome and raw[0].isspace()):
+            continue
+        else:
+            return None
+    if source_pending or (not messages and (detail or (output.strip() and not summary))):
+        return None
     return collections.Counter(messages)
 
 
@@ -271,6 +306,8 @@ def lint(root, directory, request, baseline):
     failed = code and (not warnings or any(environment_error(s.strip()) for s in output.splitlines()))
     if failed or (code not in (0, 1) and not pylint):
         return dict(result, staticStatus="error")
+    if warnings is None:
+        return dict(result, staticStatus="unparsed")
     base = directory / "warnings.json"
     if baseline:
         base.write_text(json.dumps(warnings), encoding="utf-8")

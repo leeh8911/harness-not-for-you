@@ -337,3 +337,54 @@ class EvidenceTests(unittest.TestCase):
             "print('WARN: permission denied', flush=True)\nprint('SyntaxError: bad input', flush=True)\n"
             "assert False, 'user: not found'")
         self.assertEqual(self.run_stage("tdd-red", expectedFailure="user: not found")["failure"], "expected")
+
+    def test_node_syntax_frames_are_build_failures_but_logged_syntax_is_not(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Requires Node")
+        self.run_stage("baseline")
+        for name, flags in (("bad.cjs", ""), ("bad.mjs", ""), ("bad.cjs", "--test"),
+                            ("bad.mjs", "--test --test-reporter=tap")):
+            with self.subTest(file=name, flags=flags):
+                (self.root / name).write_text("let = ;\n")
+                self.command = f'"{node}" {flags} {name}'
+                row = self.run_stage("tdd-red", expectedFailure="SyntaxError:")
+                self.assertNotEqual(row["exitCode"], 0)
+                self.assertEqual(row["failure"], "build")
+        (self.root / "ok.cjs").write_text(
+            "console.log('SyntaxError: sample input'); require('node:assert').fail('expected two')")
+        self.command = f'"{node}" --test ok.cjs'
+        self.assertEqual(self.run_stage("tdd-red", expectedFailure="expected two")["failure"], "expected")
+
+    def test_custom_output_is_not_a_clean_static_check(self):
+        lint = self.root / "lint.py"
+        opts = dict(staticCommand=f'"{sys.executable}" lint.py', staticMode="new-only", runStatic=True)
+        lint.write_text("print('All checks passed!')")
+        self.assertEqual(self.run_stage("baseline", **opts)["staticStatus"], "baseline")
+        for output in ["main.go", "/work/main.go", "a.cs(3,5): warning CS0219: unused",
+                       "All checks passed!\nextra.go", "All checks passed!\nFound 1 error.",
+                       "a.py:3:1: W1 existing\nunknown custom output"]:
+            with self.subTest(output=output):
+                lint.write_text(f"print({output!r})")
+                row = self.run_stage("after", **opts)
+                self.assertEqual(row["staticStatus"], "unparsed")
+                self.assertIsNone(row["newWarnings"])
+        for output in ["", "All checks passed!", "Checked 2 files in 3ms. No fixes applied.",
+                       "Your code has been rated at 10.00/10", "Success: no issues found in 2 source files"]:
+            lint.write_text(f"print({output!r})")
+            self.assertEqual(self.run_stage("after", **opts)["staticStatus"], "clean")
+        lint.write_text("print('main.go')")
+        self.assertEqual(self.run_stage("baseline", **opts)["staticStatus"], "unparsed")
+        lint.write_text("")
+        self.assertEqual(self.run_stage("after", **opts)["staticStatus"], "no-baseline")
+
+    def test_skip_exception_without_constructor_call(self):
+        self.run_stage("baseline")
+        path = self.root / "test_skip.py"
+        path.write_text("import unittest\nclass Suite(unittest.TestCase):\n"
+                        "    def test_case(self): raise unittest.SkipTest\n")
+        self.command = f'"{sys.executable}" -m unittest test_skip'
+        row = self.run_stage("tdd-green")
+        self.assertEqual(row["exitCode"], 0)
+        self.assertTrue(row["addedSkip"])

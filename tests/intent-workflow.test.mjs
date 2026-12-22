@@ -1165,3 +1165,20 @@ test("an unreproduced behavior leaves actionable structural and static repairs i
     assert.equal(run.current.fixes, 1);
   }
 });
+
+test("unparsed static output is reported and cannot silently pass new-only", () => {
+  for (const staticMode of ["new-only", "report"]) {
+    const run = verifyRun({ observations: {
+      "tdd-refactor": { staticMode, staticStatus: "unparsed", newWarnings: null },
+    } });
+    run.send("verify-astra-0", verification());
+    if (staticMode === "new-only") {
+      assert.equal(run.current.name, "static-exception-0");
+      run.send("static-exception-0", reply("stop"));
+      assert.match(run.current.name, /통과하지 못했습니다/);
+    } else {
+      assert.equal(run.current.status, "verified");
+      assert.equal(run.current.evidence.at(-2).staticStatus, "unparsed");
+    }
+  }
+});
