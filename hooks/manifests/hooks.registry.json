@@ -69,6 +69,19 @@
       }
     },
     {
+      "id": "agent-harness-storage-advisor",
+      "script": "storage_advisor.py",
+      "phase": "pre_tool",
+      "fail_closed": false,
+      "timeout_sec": 6,
+      "matchers": {
+        "claude": "Bash|PowerShell",
+        "codex": "Bash|exec|exec_command",
+        "gemini": "run_shell_command",
+        "antigravity": "run_command"
+      }
+    },
+    {
       "id": "agent-harness-constraint-diff-gate",
       "script": "constraint_diff_gate.py",
       "phase": "stop",
