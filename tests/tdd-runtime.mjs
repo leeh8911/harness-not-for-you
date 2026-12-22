@@ -44,7 +44,8 @@ if (lateRepair) {
   const clean = results["verify-astra-0"];
   results["verify-astra-0"] = { ...clean, passed: false, scenariosFailed: ["wrong total"],
     scenariosMissingOrFailed: ["wrong total"], findings: [{ category: "structure", severity: "major", description: "name calc" }] };
-  results["verify-astra-1"] = { ...clean, passed: false, findings: [
+  results["verify-astra-1"] = { ...clean, passed: false,
+    scenariosFailed: ["offset not added"], scenariosMissingOrFailed: ["offset not added"], findings: [
     { category: "behavior", severity: "major", location: "calc.js:1", description: "offset ignored" },
   ] };
   results["verify-astra-2"] = clean;
@@ -54,7 +55,7 @@ if (lateRepair) {
   results["fix-green-1"] = passed;
   const failureLine = "expected total 3";
   results["fix-red-sonnet-2"] = { ...passed, phase: "red", redKind: "expected", failedTests: 1,
-    expectedFailure: failureLine, testOutputSnippet: failureLine, regressions: [{ id: "B2-1", previousId: "B1-1", failureLine }] };
+    expectedFailure: failureLine, testOutputSnippet: failureLine, regressions: [{ id: "B2-1", previousId: "B1-1", duplicateIds: ["B2-2"], failureLine }] };
   results["fix-green-2"] = { ...passed, passedTests: 4 };
 }
 let state = execution.next();
@@ -81,7 +82,7 @@ while (!state.done) {
     "const calc = require('./calc'), assert = require('node:assert'); assert.equal(calc(), 2); assert.equal(calc(0), 2);");
   if (name === "fix-green-1") writeFileSync(join(worktreePath, "calc.js"), "module.exports = function calc() { return 2 }");
   if (name === "fix-red-sonnet-2") writeFileSync(join(worktreePath, "check.test.js"),
-    "try { assert.equal(calc(1), 3, 'expected total 3') } catch (err) { console.error(err.message); process.exitCode = 1 }",
+    "try { assert.equal(calc(1), 3, 'expected total 3') } catch (err) { console.error('\\x1b[31m' + err.message + '\\x1b[0m'); process.exitCode = 1 }",
     { flag: "a" });
   if (name === "fix-green-2") writeFileSync(join(worktreePath, "calc.js"), "module.exports = function calc(n=0) { return n+2 }");
   assert.ok(results[name] || ["tdd-red", "tdd-green", "tdd-refactor", "tdd-recovery"].includes(name), name);

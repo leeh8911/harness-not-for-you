@@ -88,7 +88,9 @@ class EvidenceTests(unittest.TestCase):
     def test_workflow_matches_a_later_regression_to_the_real_node_failure(self):
         result = self.check_workflow("late-repair")
         receipt = next(row for row in result["evidence"] if row["stage"] == "fix-red-2")
-        self.assertEqual(receipt["regressions"], [{"id": "B2-1", "previousId": "B1-1", "failureLine": "expected total 3"}])
+        self.assertEqual(receipt["regressions"], [{
+            "id": "B2-1", "previousId": "B1-1", "duplicateIds": ["B2-2"], "failureLine": "expected total 3",
+        }])
         self.assertEqual(result["fixes"], 2)
 
     def check_workflow(self, mode):

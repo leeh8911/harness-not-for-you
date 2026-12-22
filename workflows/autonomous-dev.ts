@@ -203,6 +203,7 @@ const IntentGapAudit = Schema.Struct({
 const Regression = Schema.Struct({
   id: Schema.String,
   previousId: Schema.NullOr(Schema.String),
+  duplicateIds: Schema.optional(Schema.Array(Schema.String)),
   failureLine: Schema.String,
 });
 
@@ -455,7 +456,7 @@ const severity = { blocker: 3, major: 2, minor: 1 };
 const plainLog = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 
 function missingCoverage(report: VerificationReportValue) {
-  return report.scenariosMissingOrFailed.some(s => !report.scenariosFailed?.includes(s));
+  return report.scenariosMissingOrFailed.filter(s => !report.scenariosFailed?.includes(s));
 }
 
 // Use the same checked-in collector as Mode A. Keep logs and patches local.
@@ -1294,19 +1295,22 @@ const runDevelopmentPass = Effect.fn(
       // Only the regression author sees earlier disputes. Keep the original ID
       // when a new report describes the same defect differently.
       const behaviorItems = [
-        ...latest.flatMap(r => (r.scenariosFailed ?? []).map(s => `실패 시나리오: ${s}`)),
-        ...blocking.filter(f => f.category === "behavior").map(f => `${f.location}: ${f.description} -> ${f.suggestedFix}`),
-      ].map((issue, i) => ({ id: `B${round + 1}-${i + 1}`, issue }));
+        ...latest.flatMap(r => (r.scenariosFailed ?? []).map(s => ({ source: "scenario", issue: `실패 시나리오: ${s}` }))),
+        ...blocking.filter(f => f.category === "behavior").map(f => ({
+          source: "finding", issue: `${f.location}: ${f.description} -> ${f.suggestedFix}`,
+        })),
+      ].map((item, i) => ({ id: `B${round + 1}-${i + 1}`, ...item }));
       const behavior = behaviorItems.length > 0;
       const unreproduced = disputes();
-      const coverage = latest.some(missingCoverage);
+      const gaps = latest.flatMap(missingCoverage);
+      const coverage = gaps.length > 0;
       const qualityFinding = blocking.some(f => f.category === "test_quality");
       const quality = coverage || qualityFinding;
       // A contradictory report cannot establish a defect to reproduce.
       const unresolved = latest.some(r => r.testCommand.trim() !== testCommand.trim() ||
         (!r.scenariosVerified.some(s => s.trim()) && !r.scenariosMissingOrFailed.length && !r.scenariosFailed?.length) ||
         ((!r.unitTestsPassed || (!r.passed && !r.findings.length)) && !r.scenariosFailed?.length &&
-          !missingCoverage(r) && !r.findings.some(f => blocking.includes(f))));
+          !missingCoverage(r).length && !r.findings.some(f => blocking.includes(f))));
       let staticBlocked = current.staticMode === "new-only" && ["new", "error", "unparsed", "no-baseline", "not-run"].includes(current.staticStatus ?? "");
       if (staticBlocked) {
         const answer = yield* ask("static-exception-" + round, {
@@ -1347,7 +1351,8 @@ const runDevelopmentPass = Effect.fn(
         const regressionBrief = behavior ?
           `최소한의 회귀 테스트로 동작 결함의 재현 여부를 확인하세요. 이번 항목: ${JSON.stringify(behaviorItems)}\n` +
           `기존 미재현 항목: ${JSON.stringify(unreproduced.map(({ id, issue }) => ({ id, issue })))}\n` +
-          `이번 항목마다 regressions에 id를 적고 같은 결함의 이전 ID를 previousId에 넣으세요. 기존 목록과 ID는 evidence에 옮기지 마세요. 위치·표현·보고 형식이 달라도 공개 동작과 원인으로 대조하고 불확실하면 previousId는 null로 두세요. ` +
+          `이번 회차의 실패 시나리오와 동작 지적이 같은 원인으로 같은 동작에 실패한 경우에만 하나로 묶으세요. 대표 id의 duplicateIds에 중복된 상대 항목 ID를 적고 별도 행은 만들지 마세요. ` +
+          `결함마다 regressions에 대표 id를 적고 같은 결함의 이전 ID를 previousId에 넣으세요. 기존 목록과 ID는 evidence에 옮기지 마세요. 위치·표현·보고 형식이 달라도 공개 동작과 원인으로 대조하고 불확실하면 previousId는 null로 두세요. ` +
           `재현한 항목만 failureLine에 해당 단언 실패를 특정하는 고유한 로그 한 줄 전체를 복사하고 testOutputSnippet에도 포함하세요. 미재현은 빈 문자열로 기록하세요.` : "";
         const regression = yield* agent(route(`fix-red-sonnet-${fixes}`, MODELS.claudeSonnet),
           phaseOptions("Regression RED", MODELS.claudeSonnet,
@@ -1359,13 +1364,27 @@ const runDevelopmentPass = Effect.fn(
         yield* requireSuccess(current);
         const links = current.regressions ?? [];
         const byId = new Map(links.map(link => [link.id, link] as const));
+        const groups = new Map(behaviorItems.map(item => [item.id, item] as const));
         const earlier = links.flatMap(link => link.previousId === null ? [] : [link.previousId]);
-        if (links.length !== byId.size || links.some(link => !behaviorItems.some(item => item.id === link.id)) ||
+        if (links.length !== byId.size || links.some(link => !groups.has(link.id)) ||
             new Set(earlier).size !== earlier.length || earlier.some(id => !pendingBehavior.has(id))) {
           return yield* stop("회귀 테스트와 동작 결함의 ID 연결이 잘못되어 중단합니다.");
         }
+        // A scenario and its duplicate finding share a single proof and pending ID.
+        // An ID can belong to only one group, never also to a separate claim.
+        for (const link of links) {
+          const primary = groups.get(link.id)!;
+          for (const id of link.duplicateIds ?? []) {
+            const duplicate = groups.get(id);
+            if (!duplicate || byId.has(id) || primary.source === duplicate.source) {
+              return yield* stop("실패 시나리오와 동작 지적의 중복 ID 연결이 잘못되어 중단합니다.");
+            }
+            primary.issue += "\n" + duplicate.issue;
+            groups.delete(id);
+          }
+        }
         const confirmed: string[] = [];
-        for (const item of behaviorItems) {
+        for (const item of groups.values()) {
           const link = byId.get(item.id);
           const id = link?.previousId ?? item.id;
           if (link && plainLog(link.failureLine).trim()) {
@@ -1382,6 +1401,9 @@ const runDevelopmentPass = Effect.fn(
         if (behavior && code) {
           const repairs = blocking.filter(f => f.category === "structure" || f.category === "static")
             .map(f => `[${f.category}/${f.severity}] ${f.location}: ${f.description} -> ${f.suggestedFix}`);
+          if (coverage && current.exitCode !== 0) {
+            repairs.push(`누락 시나리오 보강 결과를 로그와 대조하고 실패한 동작만 수정하세요.\n${gaps.join("\n")}`);
+          }
           issues = "동작 결함은 아래에 실패 근거가 있는 항목만 수정하세요.\n" + [...confirmed, ...repairs].join("\n") + staticIssue;
         } else if (behavior) {
           const reply = yield* ask("verification-unresolved", {

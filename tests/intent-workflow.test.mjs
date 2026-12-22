@@ -1321,3 +1321,86 @@ test("ANSI styling does not change the required RED line or allow its reuse", ()
     else assert.equal(run.current.name, "fix-green-1");
   }
 });
+
+function duplicateReport() {
+  const report = findings("behavior", "major", { scenariosFailed: ["wrong total"], scenariosMissingOrFailed: ["wrong total"] });
+  Object.assign(report.value.findings[0], { description: "total is wrong", location: "src/a.ts:42" });
+  return report;
+}
+
+test("an explicitly grouped scenario and finding share one failure and retain the previous ID", () => {
+  for (const late of [false, true]) {
+    const run = late ? disputedBehavior() : verifyRun();
+    const round = late ? 2 : 1;
+    run.send("verify-astra-" + (round - 1), duplicateReport());
+    assert.match(run.current.options.brief, /duplicateIds/);
+    const primary = late ? regression("B2-2", "B1-1") : regression("B1-1");
+    const group = { ...primary, duplicateIds: [late ? "B2-1" : "B1-2"] };
+    run.send("fix-red-sonnet-" + round, phaseWith({ passedTests: 3, regressions: [group] }));
+    assert.match(run.current.options.brief, /wrong total/);
+    assert.match(run.current.options.brief, /src\/a.ts:42/);
+    run.send("fix-green-" + round, phaseWith({ passedTests: 4 }));
+    run.send("verify-astra-" + round, verification());
+    assert.equal(run.current.status, "verified");
+    assert.equal(run.current.fixes, round);
+  }
+});
+
+test("grouped unreproduced reports stay one dispute and cannot clear an unrelated one", () => {
+  const run = verifyRun({ observations: { "fix-red-1": { failure: null, exitCode: 0 } } });
+  const report = duplicateReport();
+  report.value.findings.push({ category: "behavior", severity: "major", description: "wrong tax" },
+    { category: "structure", severity: "major", description: "dup" });
+  run.send("verify-astra-0", report);
+  run.send("fix-red-sonnet-1", phaseWith({ redKind: "already_satisfied", failedTests: 0, passedTests: 3,
+    regressions: [{ ...regression("B1-1", null, ""), duplicateIds: ["B1-2"] }, regression("B1-3", null, "")] }));
+  run.send("fix-green-1", phaseWith({ passedTests: 3 }));
+  run.send("verify-astra-1", duplicateReport());
+  run.send("fix-red-sonnet-2", phaseWith({ passedTests: 3,
+    regressions: [{ ...regression("B2-1", "B1-1"), duplicateIds: ["B2-2"] }] }));
+  run.send("fix-green-2", phaseWith({ passedTests: 4 }));
+  run.send("verify-astra-2", verification());
+  assert.equal(run.current.name, "verification-unresolved");
+  const pending = run.current.options.data.unreproduced;
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].id, "B1-3");
+  assert.match(pending[0].issue, /wrong tax/);
+});
+
+test("duplicates require explicit, disjoint current scenario and finding IDs", () => {
+  const group = (id, ...duplicateIds) => ({ ...regression(id), duplicateIds });
+  for (const links of [
+    [group("B1-1", "B1-9")],
+    [group("B1-1", "B1-1")],
+    [group("B1-1", "B1-2", "B1-2")],
+    [group("B1-1", "B1-2"), regression("B1-2", null, "")],
+    [group("B1-2", "B1-3")],
+  ]) {
+    const run = verifyRun();
+    const report = duplicateReport();
+    report.value.findings.push({ category: "behavior", severity: "major", description: "wrong tax" });
+    run.send("verify-astra-0", report);
+    run.send("fix-red-sonnet-1", phaseWith({ regressions: links }));
+    assert.match(run.current.name, /중단/);
+  }
+  const run = verifyRun();
+  run.send("verify-astra-0", duplicateReport());
+  run.send("fix-red-sonnet-1", phaseWith({ regressions: [regression("B1-1")] }));
+  run.send("fix-green-1", phase);
+  run.send("verify-astra-1", verification());
+  assert.equal(run.current.options.data.unreproduced[0].id, "B1-2");
+});
+
+test("a newly failing coverage case survives an unrelated unreproduced finding", () => {
+  const run = verifyRun();
+  const report = findings("behavior", "major", { scenariosMissingOrFailed: ["empty input"] });
+  report.value.findings[0].description = "wrong total";
+  run.send("verify-astra-0", report);
+  run.send("fix-red-sonnet-1", phaseWith({ regressions: [regression("B1-1", null, "")] }));
+  assert.equal(run.current.name, "fix-green-1");
+  assert.match(run.current.options.brief, /empty input/);
+  assert.doesNotMatch(run.current.options.brief, /wrong total/);
+  run.send("fix-green-1", phase);
+  run.send("verify-astra-1", verification());
+  assert.match(run.current.options.data.unreproduced[0].issue, /wrong total/);
+});
