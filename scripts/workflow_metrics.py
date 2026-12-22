@@ -63,7 +63,7 @@ def agent_metrics(step):
     for key in ("passed", "unitTestsPassed", "verifyPassed", "rootCauseAddressed", "livePathPassed", "livePathVerified"):
         if isinstance(result.get(key), bool):
             row[key] = result[key]
-    for key in ("findings", "scenariosMissingOrFailed", "criticalRisks", "missingGaps",
+    for key in ("findings", "scenariosMissingOrFailed", "scenariosFailed", "criticalRisks", "missingGaps",
                 "unsupportedRestrictions", "unsupportedRestrictionsFound", "disagreements", "gaps", "separateIssues"):
         if isinstance(result.get(key), list):
             row[key] = len(result[key])
@@ -81,7 +81,7 @@ def agent_metrics(step):
 CATEGORIES = {"behavior", "structure", "static", "test_quality"}
 SEVERITIES = {"blocker", "major", "minor"}
 FAILURES = {"environment", "implementation", "coupled_test", "unknown", "unexpected", "agent",
-            "scope", "decision", "report", "red", "mutated", "collector", "test-evidence"}
+            "scope", "decision", "report", "red", "empty", "build", "preexisting", "mutated", "collector", "test-evidence"}
 DECISIONS = {"changed", "no_change", "deferred", "expected", "characterization", "already_satisfied"}
 STATIC = {"off", "ci", "not-run", "baseline", "error", "no-baseline", "new", "clean"}
 
@@ -111,10 +111,10 @@ def observation(row):
     for field in ("elapsedMs", "exitCode", "newWarnings", "staticExit", "passedTests", "failedTests"):
         if type(row.get(field)) is int:
             data[field] = row[field]
-    for field in ("testFiles", "changedFiles"):
+    for field in ("testFiles", "changedFiles", "declarationFiles"):
         if isinstance(row.get(field), list):
             data[field] = len(row[field])
-    for field in ("addedSkip", "deletedTest", "removedAssertion"):
+    for field in ("addedSkip", "deletedTest", "removedAssertion", "buildFailed"):
         if type(row.get(field)) is bool:
             data[field] = row[field]
     for field, choices in (("failure", FAILURES), ("cause", FAILURES), ("decision", DECISIONS),

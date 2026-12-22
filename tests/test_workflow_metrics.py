@@ -140,7 +140,8 @@ class TestMetrics(unittest.TestCase):
                 {"severity": "minor", "category": "test_quality", "description": "private"},
                 {"severity": "major", "category": "behavior"}, {"category": "private"}],
             "evidence": [{"stage": "tdd-refactor", "elapsedMs": 25, "exitCode": 1, "decision": "changed",
-                          "failure": "coupled_test", "rationale": "private", "testFiles": ["private"]},
+                          "failure": "coupled_test", "rationale": "private", "testFiles": ["private"],
+                          "buildFailed": True, "declarationFiles": ["private"]},
                          {"stage": "fix-green-1", "staticMode": "new-only", "staticStatus": "new",
                           "newWarnings": 2, "exception": "private"}],
         }
@@ -152,6 +153,8 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(record["severityCounts"]["major"], 1)
         self.assertFalse(record["firstVerificationPassed"])
         self.assertEqual(record["evidence"][0]["testFiles"], 1)
+        self.assertTrue(record["evidence"][0]["buildFailed"])
+        self.assertEqual(record["evidence"][0]["declarationFiles"], 1)
         self.assertTrue(record["evidence"][1]["staticException"])
 
     def test_stopped_gate_joins_journal_evidence_and_decision(self):
