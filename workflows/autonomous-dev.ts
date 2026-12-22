@@ -1061,7 +1061,7 @@ const runDevelopmentPass = Effect.fn(
     const changed = new Set<string>();
     const authors = new Set<string>();
     const history: VerificationReportValue[] = [];
-    const unreproduced: Receipt[] = [];
+    const pendingBehavior = new Map<string, Receipt>();
     const targets = new Set(plan.tddUnits.flatMap(u => u.targetFiles));
     let lastCount = 0;
     let firstVerificationPassed = false;
@@ -1116,7 +1116,7 @@ const runDevelopmentPass = Effect.fn(
         : [];
       const build = failure === "build";
       const correctingTests = !red && (scope === "tests" || scope === "both");
-      const merging = allowConsolidation && r.deletedTestFiles?.length &&
+      const merging = allowConsolidation && (!r.deletedTest || r.deletedTestFiles?.length) &&
         r.testFiles.some(p => !r.deletedTestFiles?.includes(p)) && phase?.evidence.trim();
       const registrations = r.registrationFiles ?? [];
       if (r.addedSkip || (r.deletedTest && !merging) ||
@@ -1271,7 +1271,15 @@ const runDevelopmentPass = Effect.fn(
       verificationRounds++;
       yield* requireSuccess(yield* inspect("verify-" + round, undefined, "readonly"));
       const blocking = latest.flatMap(r => r.findings).filter(f => severity[f.severity] >= severity[gate]);
-      const behavior = latest.some(r => r.scenariosFailed?.length) || blocking.some(f => f.category === "behavior");
+      // Keep disputed items across rounds. A later RED/GREEN only resolves
+      // the findings and failed scenarios it actually addressed.
+      const behaviorItems = [
+        ...latest.flatMap(r => (r.scenariosFailed ?? []).map(s => JSON.stringify(["scenario", s]))),
+        ...blocking.filter(f => f.category === "behavior").map(f =>
+          JSON.stringify(["finding", f.location, f.scenarioId, f.description])),
+      ];
+      const behavior = behaviorItems.length > 0;
+      const unreproduced = Array.from(pendingBehavior, ([issue, evidence]) => ({ issue, evidence }));
       const coverage = latest.some(missingCoverage);
       const qualityFinding = blocking.some(f => f.category === "test_quality");
       const quality = coverage || qualityFinding;
@@ -1328,7 +1336,7 @@ const runDevelopmentPass = Effect.fn(
           code = true;
         } else if (behavior && code) {
           // Repair only the outstanding code issues before asking about disputed behavior.
-          unreproduced.push(current);
+          for (const issue of behaviorItems) pendingBehavior.set(issue, current);
           issues = blocking.filter(f => f.category === "structure" || f.category === "static")
             .map(f => `[${f.category}/${f.severity}] ${f.location}: ${f.description} -> ${f.suggestedFix}`).join("\n") + staticIssue;
         } else if (behavior) {
@@ -1347,10 +1355,12 @@ const runDevelopmentPass = Effect.fn(
       const fix = yield* agent(route(`fix-green-${fixes}`, fixModel), phaseOptions("Fix GREEN", fixModel,
         `phase=green. ${code ? "지적된 코드 결함만 수정하세요. 구조·정적 결함은 기존 테스트를 재실행하세요." : "프로덕션 코드는 유지하세요."} ` +
         `${correctTests ? qualityBrief : "테스트를 변경하지 마세요."}\n${issues}\n${testFirst ? `테스트 근거: ${current.rationale}\n로그: ${current.directory}/${current.stage}.log` : ""}`));
+      const reproduced = behavior && current.exitCode !== 0;
       current = yield* inspect("fix-green-" + fixes, fix.value, correctTests ? (code ? "both" : "tests") : "code", {
         runStatic: true, allowConsolidation: correctTests,
       });
       yield* requireSuccess(current);
+      if (reproduced) for (const issue of behaviorItems) pendingBehavior.delete(issue);
       greenModel = fixModel;
       routingSummary += ` | 수정 ${fixes}회차: ${fixModel.model}`;
     }

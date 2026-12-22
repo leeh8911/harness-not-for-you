@@ -1182,3 +1182,48 @@ test("unparsed static output is reported and cannot silently pass new-only", () 
     }
   }
 });
+
+test("coverage and same-file consolidation require a quality finding and evidence", () => {
+  for (const mode of ["supported", "no-reason", "no-quality-finding"]) {
+    const run = verifyRun({ observations: { "fix-red-1": {
+      changedFiles: ["test_a.py"], testFiles: ["test_a.py"], exitCode: 0, failure: null,
+    } } });
+    const report = findings("test_quality", "major", { scenariosMissingOrFailed: ["empty input"] });
+    if (mode === "no-quality-finding") report.value.findings = [];
+    run.send("verify-astra-0", report);
+    run.send("fix-red-sonnet-1", phaseWith({ redKind: "already_satisfied", passedTests: 1, failedTests: 0,
+      evidence: mode === "no-reason" ? "" : "Both cases and empty input use the same table assertions." }));
+    if (mode === "supported") {
+      run.send("verify-astra-1", verification());
+      assert.equal(run.current.status, "verified");
+    } else assert.match(run.current.name, /중단/);
+  }
+});
+
+test("a later reproduced and repaired finding clears only the matching dispute", () => {
+  for (const another of [null, "finding", "scenario"]) {
+    const run = verifyRun({ observations: { "fix-red-1": { failure: null, exitCode: 0 } } });
+    const failed = another === "scenario" ? ["wrong result", "separate issue"] : ["wrong result"];
+    const first = findings("behavior", "major", { scenariosFailed: failed, scenariosMissingOrFailed: failed });
+    first.value.findings.push({ category: "structure", severity: "major", description: "duplicate paths" });
+    if (another === "finding") first.value.findings.push({ category: "behavior", severity: "major", description: "separate issue" });
+    run.send("verify-astra-0", first);
+    run.send("fix-red-sonnet-1", phaseWith({ redKind: "already_satisfied", failedTests: 0, passedTests: 3 }));
+    run.send("fix-green-1", phaseWith({ passedTests: 3 }));
+    run.send("verify-astra-1", findings("behavior", "major", {
+      scenariosFailed: ["wrong result"], scenariosMissingOrFailed: ["wrong result"],
+    }));
+    run.send("fix-red-sonnet-2", phaseWith({ passedTests: 3, failedTests: 1 }));
+    run.send("fix-green-2", phaseWith({ passedTests: 4 }));
+    run.send("verify-astra-2", verification());
+    if (another) {
+      assert.equal(run.current.name, "verification-unresolved");
+      assert.equal(run.current.options.data.unreproduced.length, 1);
+      assert.match(JSON.stringify(run.current.options.data.unreproduced), /separate issue/);
+      run.send("verification-unresolved", reply("accept"));
+    }
+    assert.equal(run.current.status, another ? "accepted-with-findings" : "verified");
+    assert.equal(run.current.fixes, 2);
+    assert.equal(run.current.findings.length, another === "finding" ? 4 : 3);
+  }
+});
