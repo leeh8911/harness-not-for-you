@@ -126,6 +126,24 @@ def emit_allow(agent: str, event: str) -> int:
     return 0
 
 
+def emit_advisory(agent: str, event: str, message: str) -> int:
+    """Allow the call and attach a non-blocking notice. Never blocks: always returns 0.
+
+    Claude gets `additionalContext` (the model sees it) plus `systemMessage` (the user sees it). Codex and Gemini get
+    `systemMessage` only, because their PreToolUse/BeforeTool contracts do not guarantee `additionalContext`.
+    ASCII-escaped JSON keeps the output independent of the host's stdout encoding."""
+    if agent == "antigravity":
+        out: dict[str, Any] = {"decision": "allow", "reason": message}
+    elif agent == "gemini":
+        out = {"decision": "allow", "systemMessage": message}
+    elif agent == "codex":
+        out = {"systemMessage": message}
+    else:
+        out = {"systemMessage": message, "hookSpecificOutput": {"hookEventName": event, "additionalContext": message}}
+    print(json.dumps(out, ensure_ascii=True))
+    return 0
+
+
 def emit_block(agent: str, event: str, reason: str, *, ask_user: bool = False) -> int:
     if agent == "antigravity":
         if event == "Stop":
