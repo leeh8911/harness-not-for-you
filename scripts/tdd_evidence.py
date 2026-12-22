@@ -383,10 +383,15 @@ def collect(request):
     static = lint(root, directory, request, baseline) if baseline or request.get("runStatic") else {}
     if snapshot() != tree:
         failure = "mutated"
+    # Only exact lines from our own expected RED can substantiate individual repairs.
+    matches = {}
+    if stage.startswith("fix-red-") and failure == "expected" and request.get("failureLines"):
+        lines = {line.strip() for line in output.splitlines() if line.strip()}
+        matches["matchedFailures"] = [line for line in request["failureLines"] if line in lines]
     return dict(directory=str(directory), tree=tree, stage=stage, changedFiles=paths, testFiles=tests,
                 removedAssertion=removed, addedSkip=added_skip, deletedTest=bool(deleted),
                 deletedTestFiles=deleted, registrationFiles=registrations,
-                exitCode=code, failure=failure, elapsedMs=round((time.monotonic() - start) * 1000), **static)
+                exitCode=code, failure=failure, elapsedMs=round((time.monotonic() - start) * 1000), **matches, **static)
 
 
 if __name__ == "__main__":

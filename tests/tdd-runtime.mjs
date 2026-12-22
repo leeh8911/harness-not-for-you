@@ -39,6 +39,24 @@ const results = {
   "verify-astra-0": { reviewer: "reviewer", passed: true, unitTestsPassed: true, testCommand,
     scenariosVerified: ["returns 2"], scenariosMissingOrFailed: [], findings: [], summary: "checked" },
 };
+const lateRepair = process.argv[3] === "late-repair";
+if (lateRepair) {
+  const clean = results["verify-astra-0"];
+  results["verify-astra-0"] = { ...clean, passed: false, scenariosFailed: ["wrong total"],
+    scenariosMissingOrFailed: ["wrong total"], findings: [{ category: "structure", severity: "major", description: "name calc" }] };
+  results["verify-astra-1"] = { ...clean, passed: false, findings: [
+    { category: "behavior", severity: "major", location: "calc.js:1", description: "offset ignored" },
+  ] };
+  results["verify-astra-2"] = clean;
+  const passed = { phase: "green", testCommand, redKind: "none", expectedFailure: "", testOutputSnippet: "",
+    passedTests: 3, failedTests: 0, refactorDecision: "none", cause: "none", evidence: "tested offset" };
+  results["fix-red-sonnet-1"] = { ...passed, phase: "red", redKind: "already_satisfied" };
+  results["fix-green-1"] = passed;
+  const failureLine = "expected total 3";
+  results["fix-red-sonnet-2"] = { ...passed, phase: "red", redKind: "expected", failedTests: 1,
+    expectedFailure: failureLine, testOutputSnippet: failureLine, regressions: [{ id: "B2-1", previousId: "B1-1", failureLine }] };
+  results["fix-green-2"] = { ...passed, passedTests: 4 };
+}
 let state = execution.next();
 while (!state.done) {
   const { name, perform } = state.value;
@@ -59,6 +77,13 @@ while (!state.done) {
   if (refactor) writeFileSync(join(worktreePath, "calc.js"), "module.exports = require('./renamed')");
   if (name === "tdd-green" || name === "tdd-recovery")
     writeFileSync(join(worktreePath, "calc.js"), "module.exports = () => 2");
+  if (name === "fix-red-sonnet-1") writeFileSync(join(worktreePath, "check.test.js"),
+    "const calc = require('./calc'), assert = require('node:assert'); assert.equal(calc(), 2); assert.equal(calc(0), 2);");
+  if (name === "fix-green-1") writeFileSync(join(worktreePath, "calc.js"), "module.exports = function calc() { return 2 }");
+  if (name === "fix-red-sonnet-2") writeFileSync(join(worktreePath, "check.test.js"),
+    "try { assert.equal(calc(1), 3, 'expected total 3') } catch (err) { console.error(err.message); process.exitCode = 1 }",
+    { flag: "a" });
+  if (name === "fix-green-2") writeFileSync(join(worktreePath, "calc.js"), "module.exports = function calc(n=0) { return n+2 }");
   assert.ok(results[name] || ["tdd-red", "tdd-green", "tdd-refactor", "tdd-recovery"].includes(name), name);
   state = execution.next({ thread: "agent", outcome: "done", value: results[name] ?? {
     phase, testCommand, redKind: red ? "expected" : "none", expectedFailure: red ? "expected result 2" : "",
@@ -68,7 +93,8 @@ while (!state.done) {
   } });
 }
 assert.equal(state.value.status, "verified");
-assert.deepEqual(Array.from(state.value.evidence, e => e.exitCode), [0, 1, 0, 1, 0, 0]);
+assert.deepEqual(Array.from(state.value.evidence, e => e.exitCode),
+  [0, 1, 0, 1, 0, 0, ...(lateRepair ? [0, 0, 0, 1, 0, 0] : [])]);
 assert.deepEqual(Array.from(state.value.evidence[1].declarationFiles), ["calc.js"]);
 assert.equal(state.value.recovery, "implementation");
 console.log(JSON.stringify(state.value));

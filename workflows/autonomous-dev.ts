@@ -200,6 +200,12 @@ const IntentGapAudit = Schema.Struct({
   summary: Schema.String,
 });
 
+const Regression = Schema.Struct({
+  id: Schema.String,
+  previousId: Schema.NullOr(Schema.String),
+  failureLine: Schema.String,
+});
+
 const TddPhaseResult = Schema.Struct({
   phase: Schema.Literals(["red", "green", "refactor"]),
   testCommand: Schema.String,
@@ -212,6 +218,7 @@ const TddPhaseResult = Schema.Struct({
   declarationFiles: Schema.optional(Schema.Array(Schema.String)),
   redKind: Schema.Literals(["expected", "characterization", "already_satisfied", "none"]),
   expectedFailure: Schema.String,
+  regressions: Schema.optional(Schema.Array(Regression)),
   refactorDecision: Schema.Literals(["changed", "no_change", "deferred", "none"]),
   cause: Schema.Literals(["none", "implementation", "coupled_test", "environment", "unknown"]),
   evidence: Schema.String,
@@ -242,6 +249,7 @@ const Evidence = Schema.Struct({
   decision: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.String),
   rationale: Schema.optional(Schema.String),
+  regressions: Schema.optional(Schema.Array(Regression)),
   exception: Schema.optional(Schema.String),
 });
 type Phase = typeof TddPhaseResult.Type;
@@ -1061,7 +1069,8 @@ const runDevelopmentPass = Effect.fn(
     const changed = new Set<string>();
     const authors = new Set<string>();
     const history: VerificationReportValue[] = [];
-    const pendingBehavior = new Map<string, Receipt>();
+    const pendingBehavior = new Map<string, { issue: string; evidence: Receipt }>();
+    const disputes = () => Array.from(pendingBehavior, ([id, item]) => ({ id, ...item }));
     const targets = new Set(plan.tddUnits.flatMap(u => u.targetFiles));
     let lastCount = 0;
     let firstVerificationPassed = false;
@@ -1088,6 +1097,7 @@ const runDevelopmentPass = Effect.fn(
       const request = {
         stage, tree: previous?.tree, directory: previous?.directory, testCommand,
         worktreePath: triage.value.worktreePath, testFiles: [...tests],
+        failureLines: phase?.regressions?.map(item => item.failureLine.trim()).filter(Boolean),
         expectedFailure: phase?.expectedFailure, staticMode: payload.staticMode ?? "report",
         staticCommand: payload.staticCommand, heavyCheck: payload.heavyCheck, runStatic,
       };
@@ -1100,7 +1110,7 @@ const runDevelopmentPass = Effect.fn(
           return JSON.stringify({ stage, failure: "collector", error: String(error), elapsedMs: Date.now() - since });
         }
       }));
-      const r: Receipt & { now: number; error?: string } = JSON.parse(json);
+      const r: Receipt & { now: number; error?: string; matchedFailures?: string[] } = JSON.parse(json);
       if (r.error) return yield* stop(`${stage} 검사 실패. ${r.error}`);
       since = r.now;
       for (const f of r.changedFiles) changed.add(f);
@@ -1140,6 +1150,13 @@ const runDevelopmentPass = Effect.fn(
           const existing = (stage === "tdd-red" || r.testFiles.length > 0) && ["characterization", "already_satisfied"].includes(phase.redKind) &&
             passed && !phase.failedTests && phase.cause === "none";
           failure = phase.evidence.trim() && (expected || existing) ? null : "red";
+          if (stage.startsWith("fix-red-") && phase.regressions) {
+            const lines = phase.regressions.map(item => item.failureLine.trim()).filter(Boolean);
+            if (new Set(lines).size !== lines.length ||
+                lines.some(line => !expected || !r.matchedFailures?.includes(line) || !phase.testOutputSnippet.includes(line))) {
+              failure = "red";
+            }
+          }
         } else if (!passed || phase.failedTests || phase.cause !== "none") {
           failure = phase.cause === "none" ? "unexpected" : phase.cause;
         }
@@ -1152,6 +1169,7 @@ const runDevelopmentPass = Effect.fn(
       } else if (stage !== "baseline" && !passed) failure = failure ?? "unexpected";
       const row: Receipt = { ...r, failure, buildFailed: build, declarationFiles: declarations, ...(phase ? {
         cause: phase.cause, rationale: phase.evidence, passedTests: phase.passedTests, failedTests: phase.failedTests,
+        ...(stage.startsWith("fix-red-") ? { regressions: phase.regressions } : {}),
         decision: red ? phase.redKind : phase.refactorDecision,
       } : {}) };
       if (row.failure || row.decision || row.testFiles.length) {
@@ -1271,15 +1289,14 @@ const runDevelopmentPass = Effect.fn(
       verificationRounds++;
       yield* requireSuccess(yield* inspect("verify-" + round, undefined, "readonly"));
       const blocking = latest.flatMap(r => r.findings).filter(f => severity[f.severity] >= severity[gate]);
-      // Keep disputed items across rounds. A later RED/GREEN only resolves
-      // the findings and failed scenarios it actually addressed.
+      // Only the regression author sees earlier disputes. Keep the original ID
+      // when a new report describes the same defect differently.
       const behaviorItems = [
-        ...latest.flatMap(r => (r.scenariosFailed ?? []).map(s => JSON.stringify(["scenario", s]))),
-        ...blocking.filter(f => f.category === "behavior").map(f =>
-          JSON.stringify(["finding", f.location, f.scenarioId, f.description])),
-      ];
+        ...latest.flatMap(r => (r.scenariosFailed ?? []).map(s => `실패 시나리오: ${s}`)),
+        ...blocking.filter(f => f.category === "behavior").map(f => `${f.location}: ${f.description} -> ${f.suggestedFix}`),
+      ].map((issue, i) => ({ id: `B${round + 1}-${i + 1}`, issue }));
       const behavior = behaviorItems.length > 0;
-      const unreproduced = Array.from(pendingBehavior, ([issue, evidence]) => ({ issue, evidence }));
+      const unreproduced = disputes();
       const coverage = latest.some(missingCoverage);
       const qualityFinding = blocking.some(f => f.category === "test_quality");
       const quality = coverage || qualityFinding;
@@ -1322,28 +1339,53 @@ const runDevelopmentPass = Effect.fn(
       const qualityBrief = "누락 시나리오에는 필요한 테스트만 보강하세요. 테스트 품질 지적은 검증 강도와 공개 계약을 유지하며 해당 테스트만 교정하고 전후 근거를 기록하세요. 중복을 통합하면 검출력이 유지되는 근거를 적으세요.";
       const testFirst = behavior || coverage;
       let code = staticBlocked || blocking.some(f => ["structure", "static"].includes(f.category));
+      const reproduced: string[] = [];
       if (testFirst) {
         authors.add(MODELS.claudeSonnet.instanceId);
+        const regressionBrief = behavior ?
+          `최소한의 회귀 테스트로 동작 결함의 재현 여부를 확인하세요. 이번 항목: ${JSON.stringify(behaviorItems)}\n` +
+          `기존 미재현 항목: ${JSON.stringify(unreproduced.map(({ id, issue }) => ({ id, issue })))}\n` +
+          `이번 항목마다 regressions에 id를 적고 같은 결함의 이전 ID를 previousId에 넣으세요. 기존 목록과 ID는 evidence에 옮기지 마세요. 위치·표현·보고 형식이 달라도 공개 동작과 원인으로 대조하고 불확실하면 previousId는 null로 두세요. ` +
+          `재현한 항목만 failureLine에 해당 단언 실패를 특정하는 고유한 로그 한 줄 전체를 복사하고 testOutputSnippet에도 포함하세요. 미재현은 빈 문자열로 기록하세요.` : "";
         const regression = yield* agent(route(`fix-red-sonnet-${fixes}`, MODELS.claudeSonnet),
           phaseOptions("Regression RED", MODELS.claudeSonnet,
-            `${redRules} ${behavior ? "동작 결함을 재현하는 회귀 테스트를 먼저 작성하세요." : ""} ` +
+            `${redRules} ${regressionBrief} ` +
             `보강한 테스트가 통과하면 already_satisfied로 기록하고 재현하지 못한 이유를 적으세요. ${quality ? qualityBrief : ""}\n${issues}`));
         current = yield* inspect("fix-red-" + fixes, regression.value, "tests", {
           runStatic: !behavior && !code, allowConsolidation: qualityFinding,
         });
         yield* requireSuccess(current);
+        const links = current.regressions ?? [];
+        const byId = new Map(links.map(link => [link.id, link] as const));
+        const earlier = links.flatMap(link => link.previousId === null ? [] : [link.previousId]);
+        if (links.length !== byId.size || links.some(link => !behaviorItems.some(item => item.id === link.id)) ||
+            new Set(earlier).size !== earlier.length || earlier.some(id => !pendingBehavior.has(id))) {
+          return yield* stop("회귀 테스트와 동작 결함의 ID 연결이 잘못되어 중단합니다.");
+        }
+        const confirmed: string[] = [];
+        for (const item of behaviorItems) {
+          const link = byId.get(item.id);
+          const id = link?.previousId ?? item.id;
+          if (link?.failureLine.trim()) {
+            reproduced.push(id);
+            confirmed.push(`[${id}] ${item.issue}\n${link.failureLine}`);
+          } else if (!pendingBehavior.has(id)) {
+            pendingBehavior.set(id, { issue: item.issue, evidence: current });
+          }
+        }
         if (current.exitCode !== 0) {
+          if (behavior && !reproduced.length && !coverage) return yield* stop("재현한 결함과 실패 로그를 연결할 수 없어 중단합니다.");
           code = true;
-        } else if (behavior && code) {
-          // Repair only the outstanding code issues before asking about disputed behavior.
-          for (const issue of behaviorItems) pendingBehavior.set(issue, current);
-          issues = blocking.filter(f => f.category === "structure" || f.category === "static")
-            .map(f => `[${f.category}/${f.severity}] ${f.location}: ${f.description} -> ${f.suggestedFix}`).join("\n") + staticIssue;
+        }
+        if (behavior && code) {
+          const repairs = blocking.filter(f => f.category === "structure" || f.category === "static")
+            .map(f => `[${f.category}/${f.severity}] ${f.location}: ${f.description} -> ${f.suggestedFix}`);
+          issues = "동작 결함은 아래에 실패 근거가 있는 항목만 수정하세요.\n" + [...confirmed, ...repairs].join("\n") + staticIssue;
         } else if (behavior) {
           const reply = yield* ask("verification-unresolved", {
             kind: "verification_escalation", title: "보고된 동작 결함이 재현되지 않았습니다. 지적이 남은 상태로 수락할까요?",
             choices: ["accept", "stop"], timeout: "3 days",
-            data: { reports: unreproduced.length ? history : latest, testCommand, evidence: current, unreproduced },
+            data: { reports: unreproduced.length ? history : latest, testCommand, evidence: current, unreproduced: disputes() },
           });
           if (Option.isNone(reply) || reply.value.choice !== "accept") return yield* stop("동작 결함을 재현하지 못해 중단했습니다.");
           return result("accepted-with-findings");
@@ -1355,12 +1397,11 @@ const runDevelopmentPass = Effect.fn(
       const fix = yield* agent(route(`fix-green-${fixes}`, fixModel), phaseOptions("Fix GREEN", fixModel,
         `phase=green. ${code ? "지적된 코드 결함만 수정하세요. 구조·정적 결함은 기존 테스트를 재실행하세요." : "프로덕션 코드는 유지하세요."} ` +
         `${correctTests ? qualityBrief : "테스트를 변경하지 마세요."}\n${issues}\n${testFirst ? `테스트 근거: ${current.rationale}\n로그: ${current.directory}/${current.stage}.log` : ""}`));
-      const reproduced = behavior && current.exitCode !== 0;
       current = yield* inspect("fix-green-" + fixes, fix.value, correctTests ? (code ? "both" : "tests") : "code", {
         runStatic: true, allowConsolidation: correctTests,
       });
       yield* requireSuccess(current);
-      if (reproduced) for (const issue of behaviorItems) pendingBehavior.delete(issue);
+      for (const id of reproduced) pendingBehavior.delete(id);
       greenModel = fixModel;
       routingSummary += ` | 수정 ${fixes}회차: ${fixModel.model}`;
     }

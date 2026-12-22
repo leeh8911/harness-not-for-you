@@ -24,7 +24,8 @@ function start(inputs = {}, workflow = "autonomous-dev") {
       stage, directory: "logs", tree: "tree", now: 1, elapsedMs: 1,
       changedFiles: red ? ["a.test.ts"] : stage.includes("green") ? ["a.ts"] : [],
       testFiles: red ? ["a.test.ts"] : [], exitCode: red ? 1 : 0, failure: red ? "expected" : null,
-      addedSkip: false, deletedTest: false, removedAssertion: false, ...observations[stage],
+      addedSkip: false, deletedTest: false, removedAssertion: false,
+      matchedFailures: red ? ["expected 2", "expected 3"] : [], ...observations[stage],
     });
   };
   let entry;
@@ -268,7 +269,7 @@ test("high-risk work excludes GREEN and REFACTOR providers through two rounds of
   run.send("tdd-refactor-claude", phase);
   for (const n of [0, 1]) {
     run.send(`verify-neon-${n}`, findings("behavior"));
-    run.send(`fix-red-sonnet-${n + 1}`, phase);
+    run.send(`fix-red-sonnet-${n + 1}`, phaseWith({ regressions: [regression(`B${n + 1}-1`)] }));
     assert.equal(run.current.model, n === 0 ? astra : models.claudeOpus.model);
     run.send(`fix-green-${n + 1}`, phase);
   }
@@ -394,7 +395,7 @@ test("expensive planning does not leak into revisions, implementation or repair"
   run.send("tdd-green-astra", { outcome: "done", ...phase });
   run.send("tdd-refactor-claude", phase);
   run.send("verify-neon-0", findings("behavior"));
-  run.send("fix-red-sonnet-1", phase);
+  run.send("fix-red-sonnet-1", phaseWith({ regressions: [regression("B1-1")] }));
   expectAstra(run, "high");
 });
 
@@ -833,6 +834,7 @@ function redRun(inputs = {}) {
   return run;
 }
 const phaseWith = value => ({ ...phase, value: { ...phase.value, ...value } });
+const regression = (id, previousId = null, failureLine = "expected 2") => ({ id, previousId, failureLine });
 function refactorRun(inputs = {}) {
   const run = redRun(inputs);
   run.send("tdd-red", phase);
@@ -927,7 +929,7 @@ test("behavior requires a regression test while other fixes use one direct corre
       "fix-green-1": quality ? { changedFiles: ["test.py"], testFiles: ["test.py"] } : {},
     } });
     run.send("verify-astra-0", findings(category, "minor"));
-    if (category === "behavior") run.send("fix-red-sonnet-1", phase);
+    if (category === "behavior") run.send("fix-red-sonnet-1", phaseWith({ regressions: [regression("B1-1")] }));
     assert.equal(run.current.name, "fix-green-1");
     assert.match(run.current.options.brief, quality ? /해당 테스트만/ : /테스트를 변경하지/);
     run.send("fix-green-1", phase);
@@ -1074,7 +1076,7 @@ test("CMake test registration at either RED does not lock the entire shared buil
   const run = verifyRun({ observations: { "tdd-red": registration, "fix-red-1": registration,
     "tdd-green": { changedFiles: ["CMakeLists.txt"] } } });
   run.send("verify-astra-0", findings("behavior"));
-  run.send("fix-red-sonnet-1", phase);
+  run.send("fix-red-sonnet-1", phaseWith({ regressions: [regression("B1-1")] }));
   run.send("fix-green-1", phase);
   run.send("verify-astra-1", verification());
   assert.equal(run.current.status, "verified");
@@ -1213,8 +1215,9 @@ test("a later reproduced and repaired finding clears only the matching dispute",
     run.send("verify-astra-1", findings("behavior", "major", {
       scenariosFailed: ["wrong result"], scenariosMissingOrFailed: ["wrong result"],
     }));
-    run.send("fix-red-sonnet-2", phaseWith({ passedTests: 3, failedTests: 1 }));
-    run.send("fix-green-2", phaseWith({ passedTests: 4 }));
+    run.send("fix-red-sonnet-2", phaseWith({ passedTests: 3, failedTests: 2, testOutputSnippet: "expected 2\nexpected 3",
+      regressions: [regression("B2-1", "B1-1"), regression("B2-2", another === "scenario" ? "B1-3" : "B1-2", "expected 3")] }));
+    run.send("fix-green-2", phaseWith({ passedTests: 5 }));
     run.send("verify-astra-2", verification());
     if (another) {
       assert.equal(run.current.name, "verification-unresolved");
@@ -1225,5 +1228,79 @@ test("a later reproduced and repaired finding clears only the matching dispute",
     assert.equal(run.current.status, another ? "accepted-with-findings" : "verified");
     assert.equal(run.current.fixes, 2);
     assert.equal(run.current.findings.length, another === "finding" ? 4 : 3);
+  }
+});
+
+function disputedBehavior({ scenario = false, second = false } = {}) {
+  const run = verifyRun({ observations: { "fix-red-1": { failure: null, exitCode: 0 } } });
+  const first = findings("structure");
+  if (scenario) {
+    first.value.scenariosMissingOrFailed = ["wrong total"];
+    first.value.scenariosFailed = ["wrong total"];
+  } else first.value.findings.push({ category: "behavior", severity: "major", location: "src/a.ts:42", description: "wrong total" });
+  if (second) first.value.findings.push({ category: "behavior", severity: "major", description: "wrong tax" });
+  run.send("verify-astra-0", first);
+  assert.match(run.current.options.brief, /B1-1/);
+  run.send("fix-red-sonnet-1", phaseWith({ redKind: "already_satisfied", failedTests: 0, passedTests: 3 }));
+  run.send("fix-green-1", phaseWith({ passedTests: 3 }));
+  assert.doesNotMatch(run.current.options.brief, /B1-1|wrong total|wrong tax|verificationGate/);
+  return run;
+}
+
+test("stable IDs connect rerun evidence across moved lines, rewording and scenario-to-finding changes", () => {
+  for (const [scenario, location, description] of [
+    [false, "src/a.ts:38", "wrong total"],
+    [false, "src/a.ts:42", "total is wrong"],
+    [true, "src/a.ts:38", "total is wrong"],
+  ]) {
+    const run = disputedBehavior({ scenario });
+    const report = findings("behavior");
+    Object.assign(report.value.findings[0], { location, description });
+    run.send("verify-astra-1", report);
+    assert.match(run.current.options.brief, /B1-1/);
+    assert.match(run.current.options.brief, /B2-1/);
+    run.send("fix-red-sonnet-2", phaseWith({ passedTests: 3, regressions: [regression("B2-1", "B1-1")] }));
+    run.send("fix-green-2", phaseWith({ passedTests: 4 }));
+    run.send("verify-astra-2", verification());
+    assert.equal(run.current.status, "verified");
+    const proof = run.current.evidence.find(row => row.stage === "fix-red-2").regressions[0];
+    assert.equal(proof.previousId, "B1-1");
+    assert.equal(proof.failureLine, "expected 2");
+  }
+});
+
+test("a partial RED only authorizes and clears the item with a matching failure", () => {
+  const run = disputedBehavior({ second: true });
+  const report = findings("behavior");
+  report.value.findings[0].description = "wrong tax";
+  report.value.findings.push({ category: "behavior", severity: "major", location: "src/a.ts:42", description: "wrong total" });
+  run.send("verify-astra-1", report);
+  run.send("fix-red-sonnet-2", phaseWith({ passedTests: 3, regressions: [
+    regression("B2-1", "B1-2", ""), regression("B2-2", "B1-1"),
+  ] }));
+  assert.doesNotMatch(run.current.options.brief, /wrong tax/);
+  assert.match(run.current.options.brief, /wrong total/);
+  run.send("fix-green-2", phaseWith({ passedTests: 4 }));
+  run.send("verify-astra-2", verification());
+  assert.equal(run.current.name, "verification-unresolved");
+  const remaining = run.current.options.data.unreproduced;
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].id, "B1-2");
+  assert.match(remaining[0].issue, /wrong tax/);
+});
+
+test("unmatched log lines, unknown IDs and reusing one failure cannot clear disputed items", () => {
+  for (const regressions of [
+    [regression("B2-1", "B1-1", "invented")],
+    [regression("B2-1", "B1-9")],
+    [regression("B2-9", "B1-1")],
+    [regression("B2-1", "B1-1"), regression("B2-2", "B1-2")],
+  ]) {
+    const run = disputedBehavior({ second: true });
+    const report = findings("behavior");
+    report.value.findings.push({ category: "behavior", severity: "major", description: "tax" });
+    run.send("verify-astra-1", report);
+    run.send("fix-red-sonnet-2", phaseWith({ passedTests: 3, regressions, testOutputSnippet: "expected 2\ninvented" }));
+    assert.match(run.current.name, /중단/);
   }
 });

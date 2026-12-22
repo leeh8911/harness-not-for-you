@@ -83,6 +83,15 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.run_stage("test")["failure"], "mutated")
 
     def test_workflow_step_runs_collector_and_projects_metrics(self):
+        self.check_workflow("initial")
+
+    def test_workflow_matches_a_later_regression_to_the_real_node_failure(self):
+        result = self.check_workflow("late-repair")
+        receipt = next(row for row in result["evidence"] if row["stage"] == "fix-red-2")
+        self.assertEqual(receipt["regressions"], [{"id": "B2-1", "previousId": "B1-1", "failureLine": "expected total 3"}])
+        self.assertEqual(result["fixes"], 2)
+
+    def check_workflow(self, mode):
         import shutil
         from scripts.workflow_metrics import metrics
         node = shutil.which("node")
@@ -97,17 +106,18 @@ class EvidenceTests(unittest.TestCase):
         (self.root / "check.js").write_text(
             "require('node:assert').equal(process.env.PYTHONUTF8, '0'); "
             "if (require('fs').existsSync('check.test.js')) require('./check.test')")
-        proc = subprocess.run([node, str(Path(__file__).with_name("tdd-runtime.mjs")), str(self.root)],
+        proc = subprocess.run([node, str(Path(__file__).with_name("tdd-runtime.mjs")), str(self.root), mode],
                               env={**os.environ, "HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(home), "PYTHONUTF8": "0"},
                               capture_output=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout)
         record = metrics({"run": {"workflow": "autonomous-dev", "status": "completed", "result": result},
                           "steps": []})
-        self.assertTrue(record["firstVerificationPassed"])
+        self.assertEqual(record["firstVerificationPassed"], mode == "initial")
         self.assertEqual(record["evidence"][1]["testFiles"], 1)
         self.assertEqual(record["evidence"][1]["registrationFiles"], 1)
         self.assertNotIn(str(home), json.dumps(record))
+        return result
 
     def test_exit_status_and_failure_kind(self):
         baseline = self.run_stage("baseline")
@@ -413,3 +423,18 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual((extra["staticStatus"], extra["newWarnings"]), ("new", 1))
                 self.assertIn(check("unknown", original + "\nmain.go")["staticStatus"], {"unparsed", "error"})
                 self.assertIn(check("summary", summary)["staticStatus"], {"unparsed", "error"})
+
+    def test_only_exact_rerun_lines_can_support_individual_regressions(self):
+        self.run_stage("baseline")
+        request = dict(expectedFailure="expected 2", failureLines=["expected 2", "AssertionError: expected 2",
+                                                                 "AssertionError: missing", ""])
+        row = self.run_stage("fix-red-1", **request)
+        self.assertEqual(row["matchedFailures"], ["AssertionError: expected 2"])
+        (self.root / "check.py").write_text("print('AssertionError: expected 2')\n")
+        passed = self.run_stage("fix-red-2", **request)
+        self.assertFalse(passed.get("matchedFailures"))
+        (self.root / "check.py").write_text(
+            "print('AssertionError: expected 2')\nprint('ModuleNotFoundError: missing')\nexit(1)")
+        broken = self.run_stage("fix-red-3", **request)
+        self.assertEqual(broken["failure"], "build")
+        self.assertFalse(broken.get("matchedFailures"))
