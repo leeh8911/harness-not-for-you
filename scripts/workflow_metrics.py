@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Project one 't3 workflow show RUN --json' onto safe evaluation fields."""
+"""Project T3 run reports or in-thread TDD receipts onto safe evaluation fields."""
 
 import datetime as dt
 import json
@@ -111,7 +111,7 @@ def observation(row):
     for field in ("elapsedMs", "exitCode", "newWarnings", "staticExit", "passedTests", "failedTests"):
         if type(row.get(field)) is int:
             data[field] = row[field]
-    for field in ("testFiles", "changedFiles", "declarationFiles"):
+    for field in ("testFiles", "changedFiles", "declarationFiles", "registrationFiles", "deletedTestFiles"):
         if isinstance(row.get(field), list):
             data[field] = len(row[field])
     for field in ("addedSkip", "deletedTest", "removedAssertion", "buildFailed"):
@@ -158,7 +158,27 @@ def development_metrics(report, result, agents):
     return record
 
 
+def in_thread_metrics(report):
+    # Only aggregate stages actually observed. Receipts alone cannot prove a verdict.
+    if isinstance(report, list):
+        report = {"evidence": report}
+    elif isinstance(report, dict) and "stage" in report:
+        report = {"evidence": [report]}
+    rows = report["evidence"]
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("stage"), str) for r in rows):
+        raise ValueError("Invalid TDD receipts")
+    record = development_metrics({"steps": []}, report, [])
+    record.update(workflow="autonomous-dev", mode="in-thread")
+    stages = [r["stage"] for r in rows]
+    record["recoveriesStarted"] = stages.count("tdd-recovery")
+    record["fallbacksStarted"] = stages.count("tdd-green-fallback")
+    record["fixRoundsStarted"] = len({s.split("-", 2)[-1] for s in stages if s.startswith(("fix-red-", "fix-green-"))})
+    return record
+
+
 def metrics(report):
+    if isinstance(report, list) or isinstance(report, dict) and "run" not in report:
+        return in_thread_metrics(report)
     run = report["run"]
     result = run.get("result")
     outcome = result.get("status") if isinstance(result, dict) else None
@@ -176,6 +196,11 @@ def metrics(report):
     }
     if record["workflow"] == "autonomous-dev":
         record.update(development_metrics(report, result, agents))
+        # A coverage-only fix can complete in the test phase.
+        names = {step["name"].partition("/")[0].split("-")[-1] for step in report["steps"]
+                 if step["kind"] == "agent" and step["name"].startswith(("fix-red-", "fix-green-"))}
+        if names:
+            record["fixRoundsStarted"] = len(names)
     if record["workflow"] == "root-cause-fix":
         result = result if isinstance(result, dict) else {}
         record["diagnosisState"] = allowed(result.get("diagnosisState"), {"confirmed", "blocked", "inconclusive"})
@@ -196,4 +221,4 @@ if __name__ == "__main__":
     try:
         print(json.dumps(metrics(json.load(sys.stdin)), separators=(",", ":")))
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        sys.exit("Expected one T3 workflow show --json report on stdin.")
+        sys.exit("Expected a T3 run report or TDD receipts as JSON on stdin.")

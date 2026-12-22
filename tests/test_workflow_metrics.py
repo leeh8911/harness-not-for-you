@@ -166,3 +166,19 @@ class TestMetrics(unittest.TestCase):
         ]})
         self.assertEqual(record["evidence"], [{"stage": "tdd-red", "elapsedMs": 20, "failure": "red"}])
         self.assertNotIn("private", json.dumps(record))
+
+    def test_in_thread_cli_accepts_one_receipt_or_a_sequence_without_copying_raw_fields(self):
+        row = {"stage": "fix-red-1", "testFiles": ["private"], "registrationFiles": ["private"],
+               "directory": "private", "elapsedMs": 24, "exitCode": 1, "failure": "expected"}
+        rows = [row, {"stage": "fix-green-1"}, {"stage": "fix-red-2"}, {"stage": "tdd-recovery"}]
+        script = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "workflow_metrics.py"
+        for payload in [row, rows, {"evidence": rows, "firstVerificationPassed": False}]:
+            proc = subprocess.run([sys.executable, str(script)], input=json.dumps(payload),
+                                  text=True, capture_output=True, check=True)
+            self.assertNotIn("private", proc.stdout)
+            record = json.loads(proc.stdout)
+            self.assertEqual(record["mode"], "in-thread")
+            self.assertEqual(record["fixRoundsStarted"], 1 if payload is row else 2)
+            self.assertEqual(record["evidence"][0]["registrationFiles"], 1)
+            self.assertEqual(record["evidence"][0]["elapsedMs"], 24)
+            self.assertNotIn("outcome", record)
