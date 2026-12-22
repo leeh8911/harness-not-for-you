@@ -452,6 +452,7 @@ function formatFindings(report: VerificationReportValue): string {
 }
 
 const severity = { blocker: 3, major: 2, minor: 1 };
+const plainLog = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 
 function missingCoverage(report: VerificationReportValue) {
   return report.scenariosMissingOrFailed.some(s => !report.scenariosFailed?.includes(s));
@@ -1097,7 +1098,7 @@ const runDevelopmentPass = Effect.fn(
       const request = {
         stage, tree: previous?.tree, directory: previous?.directory, testCommand,
         worktreePath: triage.value.worktreePath, testFiles: [...tests],
-        failureLines: phase?.regressions?.map(item => item.failureLine.trim()).filter(Boolean),
+        failureLines: phase?.regressions?.map(item => plainLog(item.failureLine).trim()).filter(Boolean),
         expectedFailure: phase?.expectedFailure, staticMode: payload.staticMode ?? "report",
         staticCommand: payload.staticCommand, heavyCheck: payload.heavyCheck, runStatic,
       };
@@ -1145,15 +1146,16 @@ const runDevelopmentPass = Effect.fn(
             phase.failedTests < 0 || phase.passedTests < 0 ||
             (!build && (!total || (total < lastCount && !correctingTests && !merging)))) failure = "report";
         else if (red) {
+          const snippet = plainLog(phase.testOutputSnippet);
           const expected = !["environment", "unknown"].includes(phase.cause) && phase.redKind === "expected" && phase.failedTests > 0 && (stage === "tdd-red" || r.testFiles.length > 0) &&
-            failure === "expected" && phase.expectedFailure.trim() && phase.testOutputSnippet.includes(phase.expectedFailure);
+            failure === "expected" && plainLog(phase.expectedFailure).trim() && snippet.includes(plainLog(phase.expectedFailure));
           const existing = (stage === "tdd-red" || r.testFiles.length > 0) && ["characterization", "already_satisfied"].includes(phase.redKind) &&
             passed && !phase.failedTests && phase.cause === "none";
           failure = phase.evidence.trim() && (expected || existing) ? null : "red";
           if (stage.startsWith("fix-red-") && phase.regressions) {
-            const lines = phase.regressions.map(item => item.failureLine.trim()).filter(Boolean);
+            const lines = phase.regressions.map(item => plainLog(item.failureLine).trim()).filter(Boolean);
             if (new Set(lines).size !== lines.length ||
-                lines.some(line => !expected || !r.matchedFailures?.includes(line) || !phase.testOutputSnippet.includes(line))) {
+                lines.some(line => !expected || !r.matchedFailures?.includes(line) || !snippet.includes(line))) {
               failure = "red";
             }
           }
@@ -1366,7 +1368,7 @@ const runDevelopmentPass = Effect.fn(
         for (const item of behaviorItems) {
           const link = byId.get(item.id);
           const id = link?.previousId ?? item.id;
-          if (link?.failureLine.trim()) {
+          if (link && plainLog(link.failureLine).trim()) {
             reproduced.push(id);
             confirmed.push(`[${id}] ${item.issue}\n${link.failureLine}`);
           } else if (!pendingBehavior.has(id)) {

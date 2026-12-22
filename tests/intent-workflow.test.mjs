@@ -1304,3 +1304,20 @@ test("unmatched log lines, unknown IDs and reusing one failure cannot clear disp
     assert.match(run.current.name, /중단/);
   }
 });
+
+test("ANSI styling does not change the required RED line or allow its reuse", () => {
+  const colored = "\x1b[31mexpected\x1b[0m 2";
+  for (const duplicate of [false, true]) {
+    const run = verifyRun();
+    const report = findings("behavior");
+    const regressions = [regression("B1-1", null, duplicate ? colored : "expected 2")];
+    if (duplicate) {
+      report.value.findings.push({ category: "behavior", severity: "major", description: "different" });
+      regressions.push(regression("B1-2"));
+    }
+    run.send("verify-astra-0", report);
+    run.send("fix-red-sonnet-1", phaseWith({ regressions, testOutputSnippet: colored }));
+    if (duplicate) assert.match(run.current.name, /중단/);
+    else assert.equal(run.current.name, "fix-green-1");
+  }
+});

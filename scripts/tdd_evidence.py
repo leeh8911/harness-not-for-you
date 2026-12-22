@@ -203,7 +203,7 @@ CLEAN_SUMMARY = re.compile(
     r"Checked \d+ files? in [\d.]+(?:µs|μs|us|ms|s)\. No fixes applied\.|"
     r"Your code has been rated at [\d.]+/10.*")
 DIAGNOSTIC_DETAIL = re.compile(
-    r"No fixes available \(\d+ hidden fix(?:es)? can be enabled with the --unsafe-fixes option\)\.$|"
+    r"No fixes available \(\d+ hidden fix(?:es)? can be enabled with the (?:`--unsafe-fixes`|--unsafe-fixes) option\)\.$|"
     r"Found \d+ infos?\.$|Found \d+ (?:errors?|warnings?)\b|(?:\[\*\] )?\d+ (?:fixable|unsafe fix)|"
     r"\*+ Module |✖ \d+ problems?|(?:\d+ errors? and )?\d+ warnings? potentially fixable|"
     r"(?:check|lint|format) ━+")
@@ -270,6 +270,7 @@ def execute(command, root, log):
 
 def test_failure(code, output, expected, baseline):
     output = ANSI.sub("", output)
+    expected = ANSI.sub("", expected)
     if code:
         if code in (126, 127, 9009):
             return "environment"
@@ -386,8 +387,9 @@ def collect(request):
     # Only exact lines from our own expected RED can substantiate individual repairs.
     matches = {}
     if stage.startswith("fix-red-") and failure == "expected" and request.get("failureLines"):
-        lines = {line.strip() for line in output.splitlines() if line.strip()}
-        matches["matchedFailures"] = [line for line in request["failureLines"] if line in lines]
+        lines = {line.strip() for line in ANSI.sub("", output).splitlines() if line.strip()}
+        requested = (ANSI.sub("", line).strip() for line in request["failureLines"])
+        matches["matchedFailures"] = [line for line in requested if line in lines]
     return dict(directory=str(directory), tree=tree, stage=stage, changedFiles=paths, testFiles=tests,
                 removedAssertion=removed, addedSkip=added_skip, deletedTest=bool(deleted),
                 deletedTestFiles=deleted, registrationFiles=registrations,

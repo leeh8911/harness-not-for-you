@@ -403,6 +403,8 @@ class EvidenceTests(unittest.TestCase):
         lint = self.root / "lint.py"
         opts = dict(staticCommand=f'"{sys.executable}" lint.py', staticMode="new-only", runStatic=True)
         for issue, summary, code in (
+            ("a.py:2:5: F841 Local variable `x` is assigned to but never used",
+             "Found 1 error.\nNo fixes available (1 hidden fix can be enabled with the `--unsafe-fixes` option).", 1),
             ("a.py:1:3: F841 unused variable",
              "Found 1 error.\nNo fixes available (1 hidden fix can be enabled with the --unsafe-fixes option).", 1),
             ("a.js:1:3 lint/style/useConst ━━━\n  ℹ Prefer const.", "Found 1 info.", 0),
@@ -415,7 +417,7 @@ class EvidenceTests(unittest.TestCase):
 
                 original = issue + "\n" + summary
                 self.assertEqual(check("baseline", original)["staticStatus"], "baseline")
-                same = check("same", original.replace(":1:3", ":8:3"))
+                same = check("same", original.replace(":1:3", ":8:3").replace(":2:5", ":8:5"))
                 self.assertEqual((same["staticStatus"], same["newWarnings"]), ("clean", 0))
                 plural = summary.replace("1 hidden fix ", "2 hidden fixes ").replace("1 error.", "2 errors.")
                 plural = plural.replace("1 info.", "2 infos.")
@@ -423,11 +425,17 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual((extra["staticStatus"], extra["newWarnings"]), ("new", 1))
                 self.assertIn(check("unknown", original + "\nmain.go")["staticStatus"], {"unparsed", "error"})
                 self.assertIn(check("summary", summary)["staticStatus"], {"unparsed", "error"})
+                if "F841" in issue:
+                    self.assertEqual(check("noise", original + " main.go")["staticStatus"], "error")
 
     def test_only_exact_rerun_lines_can_support_individual_regressions(self):
         self.run_stage("baseline")
         request = dict(expectedFailure="expected 2", failureLines=["expected 2", "AssertionError: expected 2",
                                                                  "AssertionError: missing", ""])
+        row = self.run_stage("fix-red-1", **request)
+        self.assertEqual(row["matchedFailures"], ["AssertionError: expected 2"])
+        colored = "\x1b[31mAssertionError: expected 2\x1b[0m"
+        (self.root / "check.py").write_text(f"print({colored!r})\nexit(1)")
         row = self.run_stage("fix-red-1", **request)
         self.assertEqual(row["matchedFailures"], ["AssertionError: expected 2"])
         (self.root / "check.py").write_text("print('AssertionError: expected 2')\n")
