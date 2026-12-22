@@ -12,37 +12,163 @@ import time
 
 TEST = re.compile(r"(^|/)(__tests__|tests?|specs?)/|(^|/)(test[_.-]|conftest\.)|[._-](test|spec)s?\.|Tests?\.")
 EMPTY = re.compile(
-    r"^\s*(?:no tests (?:ran|(?:were )?found|collected)|Ran 0 tests|# tests 0|ℹ tests 0|"
-    r"collected 0 items|\[=+\]\s+Running 0 tests?|Summary:\s+0 tests?)\b", re.I | re.M)
-GO_EMPTY = re.compile(r"^\?\s+\S+\s+\[no test files\]\s*$", re.M)
-ENVIRONMENT = re.compile(
-    r"^(?:'[^']+' (?:is not recognized as (?:an )?internal|.*내부 또는 외부 명령)|"
-    r"(?:[^:\n]+:\s*)+(?:command not found|not found|permission denied|cannot execute binary file)\s*$|"
-    r"PermissionError: \[Errno 13\]|(?:/[^:]+/)?(?:ba)?sh: .*: (?:not found|Permission denied)$)", re.I | re.M)
+    r"^(?:no tests (?:ran|(?:were )?found|collected)|Ran 0 tests|# tests 0|ℹ tests 0|"
+    r"collected 0 items|Summary:\s+0 tests?)\b", re.I)
+GTEST = re.compile(r"^\[=+\]\s+Running (\d+) tests?\b")
+GO_RESULT = re.compile(r"^(?:\?|ok|FAIL)\s+\S+\s+")
+WINDOWS_COMMAND = re.compile(
+    r"^'[^']+'(?:\s+is not recognized as an internal or external command|은\(는\) 내부 또는 외부 명령)", re.I)
+SHELL = re.compile(r"^(?:/\S*/)?(?:sh|bash|dash|zsh|ksh):", re.I)
 BUILD = re.compile(
-    r"^(?:E\s+)?(?:ModuleNotFoundError|ImportError|SyntaxError|IndentationError):|"
-    r"^(?:Error(?: \[ERR_MODULE_NOT_FOUND\])?: Cannot find (?:module|package) |"
+    r"^(?:FAIL\s+\S+\s+\[build failed\]|(?:\[ERROR\]\s+)?compilation (?:failed|error)\b|"
+    r"(?:Error(?: \[ERR_MODULE_NOT_FOUND\])?: )?Cannot find (?:module|package)\b|"
     r".+:\d+(?::\d+)?: (?:fatal )?error:|error\[E\d+\]:|error: could not compile|"
     r".*\berror (?:TS|CS|C)\d+:|(?:fatal )?error: cannot find symbol|"
-    r"Failed to compile\b|BUILD FAILED\b|compilation (?:failed|error)\b|.*errors? during collection\b)", re.I | re.M)
+    r"Failed to compile\b|BUILD FAILED\b|.*errors? during collection\b)", re.I)
+SOURCE_LOCATION = re.compile(r'^(?:File ".+", line \d+|.+\.[cm]?[jt]sx?:\d+|Traceback \(most recent call last\):)')
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def environment_error(line):
+    if WINDOWS_COMMAND.match(line) or line.startswith("PermissionError: [Errno 13]"):
+        return True
+    # A shell error has a known emitter and a terminal diagnostic. Do not try
+    # every possible split of a colon-delimited log record.
+    return bool(SHELL.match(line)) and line.rpartition(":")[2].strip().lower() in {
+        "not found", "command not found", "permission denied", "cannot execute binary file",
+    }
+
+
+def execution_failure(output):
+    location = False
+    for raw in output.splitlines():
+        line = raw.strip()
+        if environment_error(line):
+            return "environment"
+        if BUILD.match(line):
+            return "build"
+        if SOURCE_LOCATION.match(line):
+            location = True
+        if re.match(r"^(?:E\s+)?(?:ModuleNotFoundError|ImportError):", line):
+            return "build"
+        # A printed syntax error can be a parser fixture. Real interpreter
+        # diagnostics include a file location or the test runner's error prefix.
+        if re.match(r"^E\s+(?:SyntaxError|IndentationError):", line) or (
+                location and line.startswith(("SyntaxError:", "IndentationError:"))):
+            return "build"
+        if not line or line.startswith("AssertionError"):
+            location = False
+    return None
+
+
+def empty_suite(output):
+    empty = False
+    for raw in output.splitlines():
+        line = raw.strip()
+        gtest = GTEST.match(line)
+        if gtest:
+            if gtest[1] != "0":
+                return False
+            empty = True
+        elif GO_RESULT.match(line):
+            if not line.endswith(("[no test files]", "[no tests to run]")):
+                return False
+            empty = True
+        elif EMPTY.match(line):
+            empty = True
+    return empty
+
+
 SKIP = re.compile(
-    r"(?:@(?:unittest\.)?(?:expectedFailure|skip(?:If|Unless)?|Disabled|Ignore)\b|"
-    r"\bpytest\.mark\.(?:skip(?:if)?|xfail)\b|\b(?:it|test|describe|suite)(?:\.each)?\.(?:skip|only|todo)\b|"
-    r"\b(?:t|b|tb)\.Skip(?:Now|f)?\s*\(|\b(?:self\.skipTest|pytest\.(?:skip|xfail)|this\.skip)\s*\(|"
-    r"(?<![\w.])(?:skip|xfail|xdescribe|xit|xtest|GTEST_SKIP)\s*\(|\bDISABLED_\w+)")
+    r"@(?:unittest\.)?(?:expectedFailure|skip(?:If|Unless)?|Disabled|Ignore)\b|"
+    r"\bpytest\.mark\.(?:skip(?:if)?|xfail)\b|\b(?:t|b|tb)\.Skip(?:Now|f)?\s*\(|"
+    r"\b(?:(?:self|cls)\.skipTest|(?:unittest\.)?SkipTest|pytest\.(?:skip|xfail)|this\.skip)\s*\(|"
+    r"(?<![\w.])(?:skip|xfail|xdescribe|xit|xtest|GTEST_SKIP)\s*\(|\bDISABLED_\w+")
+TEST_API = re.compile(r"(?<![\w.])(?:it|test|describe|suite|t|ctx)\b")
+METHOD = re.compile(r"\s*\.\s*(\w+)")
+
+
+def adds_skip(line):
+    code = re.split(r"//|#|/\*", line, 1)[0]
+    if SKIP.search(code):
+        return True
+    # Follow a test API's method chain, including arguments to parameterized
+    # tests. A method with the same name on an unrelated object is not a skip.
+    for receiver in TEST_API.finditer(code):
+        pos = receiver.end()
+        while method := METHOD.match(code, pos):
+            if method[1] in {"skip", "skipIf", "skipUnless", "only", "todo"}:
+                return True
+            pos = method.end()
+            if method[1] == "each" and code.startswith("(", pos):
+                depth = 1
+                pos += 1
+                while depth and pos < len(code):
+                    depth += (code[pos] == "(") - (code[pos] == ")")
+                    pos += 1
+    return False
+
+
 ASSERTION = re.compile(r"\b(assert\w*|expect|require|CHECK\w*|ASSERT\w*|EXPECT\w*)\b")
 
 
+CMAKE_COMMAND = re.compile(r"(\w+)\s*\(([^()]*)\)", re.S)
+
+
 def registers_tests(patch):
-    # A shared CMake file is exempt only for an additive test registration diff.
-    changes = [line for line in patch.splitlines() if line.startswith(("+", "-"))
-               and not line.startswith(("+++", "---")) and line[1:].strip()]
-    if not changes or any(line.startswith("-") for line in changes):
-        return False
-    additions = "\n".join(line[1:].split("#", 1)[0] for line in changes)
-    return bool(re.fullmatch(
-        r"(?:\s*(?:ament_add_gtest|ament_add_gmock|catkin_add_gtest|add_test|gtest_discover_tests|"
-        r"gtest_add_tests)\s*\([^()]*\))+\s*", additions, re.I))
+    """Allow additive registrations and dependencies local to new test targets."""
+    additions = []
+    for line in patch.splitlines():
+        if line.startswith(("+++", "---")):
+            continue
+        if line.startswith("-") and line[1:].strip():
+            return False
+        if line.startswith("+"):
+            additions.append(line[1:].split("#", 1)[0])
+    text = "\n".join(additions).strip()
+    targets, executables, registered, dependencies = set(), set(), set(), set()
+    guards = []
+    pos = 0
+    while pos < len(text):
+        match = CMAKE_COMMAND.match(text, pos)
+        if not match:
+            return False
+        name, args = match[1].lower(), match[2].split()
+        pos = match.end()
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if name == "endif":
+            if not guards or (args and args != guards[-1]):
+                return False
+            guards.pop()
+            continue
+        if not args:
+            return False
+        target = args[0]
+        if name == "if":
+            if len(args) == 2 and target == "TARGET":
+                dependencies.add(args[1])
+            elif args != ["BUILD_TESTING"]:
+                return False
+            guards.append(args)
+        elif name in {"ament_add_gtest", "ament_add_gmock", "catkin_add_gtest"}:
+            targets.add(target)
+        elif name == "add_executable":
+            executables.add(target)
+        elif name in {"target_link_libraries", "ament_target_dependencies"}:
+            dependencies.add(target)
+        elif name in {"gtest_discover_tests", "gtest_add_tests"}:
+            registered.add(args[1] if target == "TARGET" and len(args) > 1 else target)
+        elif name == "add_test":
+            # Both add_test(name executable ...) and add_test(NAME name COMMAND executable ...).
+            index = 3 if target == "NAME" and args[2:3] == ["COMMAND"] else 1
+            if len(args) <= index:
+                return False
+            registered.add(args[index].removeprefix("$<TARGET_FILE:").removesuffix(">"))
+        else:
+            return False
+    return (not guards and bool(targets or registered) and executables <= registered
+            and dependencies <= (targets | executables))
 
 
 def detect(root):
@@ -59,44 +185,39 @@ def detect(root):
     return ""
 
 
-SUMMARY = re.compile(
-    r"^(?:Found \d+ (?:errors?|warnings?)\b|All checks passed|✖|\d+ problems?|\[\*\]\s+\d+ fixable\b|"
-    r"Checked \d+ files? in\b|Success: no issues found\b|No fixes applied\.)")
-
-
-PYLINT = re.compile(r"^(.+?):\d+:\d+: ([EWRC]\d{4}: .*)$", re.M)
+LOCATION = re.compile(r"^(.+?):\d+(?::\d+)?:\s+(.+)$")
+PYLINT = re.compile(r"^.+:\d+:\d+: [EWRC]\d{4}:", re.M)
+BIOME = re.compile(r"^(.+?)\s+((?:lint|assist|parse|format)(?:/\S+)?)(?:\s+FIXABLE)?(?:\s+━+)?$")
+STYLISH = re.compile(r"^\d+:\d+\s+((?:warning|error)\s+.+)$", re.I)
 
 
 def diagnostics(output):
-    # Keep file, rule, message and multiplicity. Moving a line isn't a new warning.
-    pylint = PYLINT.findall(output)
-    if pylint:
-        return collections.Counter(f"{path}: {issue}" for path, issue in pylint)
+    # Project only diagnostics. Summaries, ratings, fixes and source frames
+    # have no diagnostic location or rule and must not affect the multiset.
     source = ""
-    lines = []
-    biome = []
+    messages = []
     header = None
-    for line in output.splitlines():
-        line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
-        # Biome emits a location and rule, then a message followed by a code frame.
-        match = re.match(r"^(.+?):\d+:\d+\s+((?:lint|assist|parse|format)(?:/\S+)*)\b", line)
-        if match:
-            header = " ".join(match.groups())
-            biome.append(header)
+    for raw in ANSI.sub("", output).splitlines():
+        line = raw.strip()
+        if not line:
             continue
         if header and re.match(r"^[×!ℹi]\s+", line):
-            biome[-1] += " " + line
+            messages[-1] += " " + line
             header = None
             continue
-        if not line or SUMMARY.match(line) or re.match(r"^\d+ errors? and \d+ warnings? potentially fixable", line):
-            continue
-        if re.match(r"^(\w:)?[/\\].*\.\w+$", line):
+        header = BIOME.fullmatch(line)
+        if header:
+            file = re.sub(r":\d+:\d+$", "", header[1])
+            messages.append(f"{file} {header[2]}")
+        elif match := LOCATION.match(line):
+            messages.append(f"{match[1]}: {match[2]}")
+        elif match := STYLISH.match(line):
+            messages.append(source + " " + " ".join(match[1].split()))
+        elif re.match(r"^(\w:)?[/\\].*\.\w+$", line):
             source = line
-            continue
-        if re.match(r"^\d+:\d+\s", line):
-            line = source + " " + " ".join(line.split()[1:])
-        lines.append(re.sub(r":\d+(:\d+)?:", ":", line))
-    return collections.Counter(biome or lines)
+        elif re.match(r"^(?:warning|error|fatal error)(?:\[[^\]]+\])?: ", line, re.I):
+            messages.append(line)
+    return collections.Counter(messages)
 
 
 def execute(command, root, log):
@@ -112,12 +233,14 @@ def execute(command, root, log):
 
 
 def test_failure(code, output, expected, baseline):
+    output = ANSI.sub("", output)
     if code:
-        if code in (126, 127, 9009) or ENVIRONMENT.search(output):
+        if code in (126, 127, 9009):
             return "environment"
-        if BUILD.search(output):
-            return "build"
-    if EMPTY.search(output) or (GO_EMPTY.search(output) and not re.search(r"^(?:ok|FAIL)\s+", output, re.M)):
+        failure = execution_failure(output)
+        if failure:
+            return failure
+    if empty_suite(output):
         return "empty"
     if not code:
         return None
@@ -145,7 +268,8 @@ def lint(root, directory, request, baseline):
     warnings = diagnostics(output)
     # Pylint uses bit flags for error, warning, refactor and convention diagnostics.
     pylint = code > 0 and not (code & ~30) and PYLINT.search(output)
-    if (code not in (0, 1) and not pylint) or (code and (ENVIRONMENT.search(output) or not warnings)):
+    failed = code and (not warnings or any(environment_error(s.strip()) for s in output.splitlines()))
+    if failed or (code not in (0, 1) and not pylint):
         return dict(result, staticStatus="error")
     base = directory / "warnings.json"
     if baseline:
@@ -194,7 +318,7 @@ def collect(request):
         git("read-tree", "--empty" if unborn else "HEAD")
         # Exclude generated bytecode, while still observing changes to tracked files.
         git("add", "-A", "--", ".", ":(exclude,glob)**/__pycache__/*.pyc")
-        git("add", "-u", "--", ".")
+        git("add", "-u")
         return git("write-tree").strip()
 
     tree = snapshot()
@@ -210,7 +334,7 @@ def collect(request):
     test_diff = git(*diff, "-U0", previous, tree, "--", *tests) if tests else ""
     lines = test_diff.splitlines()
     additions = (s[1:].strip() for s in lines if s.startswith("+") and not s.startswith("+++"))
-    added_skip = any(SKIP.search(re.split(r"//|#|/\*", s)[0]) for s in additions)
+    added_skip = any(adds_skip(s) for s in additions)
     removed = any(s.startswith("-") and ASSERTION.search(s) for s in lines)
     deleted = [p for p in tests if not os.path.lexists(root / p)]
     command = request["testCommand"]

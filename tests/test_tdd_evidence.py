@@ -222,3 +222,118 @@ class EvidenceTests(unittest.TestCase):
                     self.assertEqual(self.run_stage("final", runStatic=True)["newWarnings"], 0)
                     source.write_text(after + extra)
                     self.assertEqual(self.run_stage("final", runStatic=True)["newWarnings"], 1)
+
+            # One lint issue remains unchanged while a file-level format issue appears.
+            (self.root / "package.json").write_text(json.dumps({"scripts": {"lint": "biome check sample.js"}}))
+            source.write_bytes(b"debugger;\n")
+            self.assertEqual(self.run_stage("baseline")["staticStatus"], "baseline")
+            source.write_bytes(b"debugger;    \n")
+            self.assertEqual(self.run_stage("final", runStatic=True)["newWarnings"], 1)
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
+    def test_missing_command_in_both_windows_code_pages(self):
+        self.run_stage("baseline")
+        original = subprocess.check_output(["chcp.com"]).split()[-1].decode("ascii")
+        try:
+            for page in ("949", "65001"):
+                with self.subTest(page=page):
+                    subprocess.check_call(["chcp.com", page], stdout=subprocess.DEVNULL)
+                    self.command = "chcp.com && missing_command_for_tdd_evidence"
+                    result = self.run_stage("tdd-green")
+                    output = (Path(result["directory"]) / "tdd-green.log").read_bytes()
+                    self.assertIn(page.encode(), output)
+                    self.assertIn(b"missing_command_for_tdd_evidence", output)
+                    self.assertEqual(result["failure"], "environment")
+        finally:
+            subprocess.check_call(["chcp.com", original], stdout=subprocess.DEVNULL)
+
+    def test_shell_and_build_diagnostics_are_not_free_text(self):
+        from scripts.tdd_evidence import test_failure
+        cases = {
+            "FAIL pkg [build failed]": "build",
+            "    Cannot find module 'module' from 'a.test.js'": "build",
+            "    Cannot find module": "build",
+            "[ERROR] COMPILATION ERROR :": "build",
+            '  File "a.py", line 1\n    if\nSyntaxError: invalid syntax': "build",
+            "E     SyntaxError: invalid syntax": "build",
+            "/bin/sh: 1: missing: not found": "environment",
+            "bash: missing: command not found": "environment",
+            "PermissionError: [Errno 13] Permission denied": "environment",
+            "'missing'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램, 또는": "environment",
+            "'missing' is not recognized as an internal or external command,": "environment",
+            "WARN: permission denied": "expected",
+            "AssertionError: user: not found": "expected",
+            "SyntaxError: sample input": "expected",
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(test_failure(1, line + "\nAssertionError: expected two", "expected two", False),
+                                 expected)
+                self.assertIsNone(test_failure(0, line, "", False))
+
+    def test_clean_linter_and_diagnostic_summary(self):
+        clean = "------------------------------------------------------------------\nYour code has been rated at 10.00/10\n"
+        self.assertFalse(diagnostics(clean))
+        self.assertFalse(diagnostics("Found 1 error.\n1 unsafe fix available (with --unsafe-fixes)."))
+        self.assertEqual(sum(diagnostics("a.js:1:2 lint/suspicious/noDebugger FIXABLE ━━━\n"
+                                         "  × unexpected debugger\nb.js format ━━━\n"
+                                         "  × Formatter would have printed the following content:\n").values()), 2)
+
+    def test_reported_test_totals_across_binaries(self):
+        from scripts.tdd_evidence import test_failure
+        empty = "[==========] Running 0 tests from 0 test suites."
+        some = "[==========] Running 1 test from 1 test suite."
+        self.assertIsNone(test_failure(0, empty + "\n" + some, "", False))
+        self.assertIsNone(test_failure(0, some + "\n" + empty, "", False))
+        self.assertEqual(test_failure(0, "ok\tpkg\t0.01s [no tests to run]", "", False), "empty")
+        self.assertIsNone(test_failure(0, "ok\tpkg\t0.01s [no tests to run]\nok\tpkg2\t0.1s", "", False))
+
+    def test_unborn_empty_repository(self):
+        self.root = self.root.parent / "empty"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.command = f'"{sys.executable}" -c "print(1)"'
+        self.assertIsNone(self.run_stage("baseline")["failure"])
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+
+    def test_long_key_value_log_does_not_hide_assertion(self):
+        self.run_stage("baseline")
+        (self.root / "check.py").write_text(
+            "print('key: value: ' * 40 + 'end')\nprint('AssertionError: expected two')\nexit(1)")
+        self.assertEqual(self.run_stage("tdd-red", expectedFailure="expected two")["failure"], "expected")
+
+    def test_skip_calls_and_unrelated_lookalikes(self):
+        from scripts.tdd_evidence import adds_skip
+        for call in ["t.skip('later')", "t.todo()", "ctx.skip()", "test.skipIf(broken)",
+                     "it.concurrent.skip('case')", "test.each([[1], [2]]).skip('a')",
+                     "cls.skipTest('later')", "raise unittest.SkipTest()"]:
+            self.assertTrue(adds_skip(call), call)
+        for line in ["stream.skip(1)", "expect(button.disabled).toBe(true)", "objects.only('id')",
+                     "test.each([1]).run()", "ctx.skipped()", "# t.skip()", "it('case', () => data.skip(1))"]:
+            self.assertFalse(adds_skip(line), line)
+        self.run_stage("baseline")
+        (self.root / "test_case.js").write_text("t.skip('later')")
+        self.assertTrue(self.run_stage("fix-red-1")["addedSkip"])
+
+    def test_cmake_dependency_scope_is_limited_to_registered_targets(self):
+        from scripts.tdd_evidence import registers_tests
+        ament = "+ament_add_gtest(test_a test.cpp)\n"
+        exe = "+add_executable(test_b test_b.cpp)\n"
+        link = "+target_link_libraries(test_a PRIVATE library)\n"
+        discover = "+gtest_discover_tests(test_b)\n"
+        for change in [ament + link, "+if(BUILD_TESTING)\n" + ament + link +
+                       "+ament_target_dependencies(test_a rclcpp)\n+endif()\n",
+                       exe + "+target_link_libraries(test_b GTest::gtest_main)\n" + discover,
+                       exe + "+add_test(NAME test_b COMMAND test_b)\n"]:
+            self.assertTrue(registers_tests(change), change)
+        for change in [link, ament + "+target_link_libraries(prod x)", ament + exe,
+                       "+if(BUILD_TESTING)\n" + ament, ament + "-add_library(prod x)",
+                       discover + "+ament_target_dependencies(test_b prod)", exe + "+gtest_discover_tests(prod)"]:
+            self.assertFalse(registers_tests(change), change)
+
+    def test_real_assertion_with_syntax_and_permission_logs(self):
+        self.run_stage("baseline")
+        (self.root / "check.py").write_text(
+            "print('WARN: permission denied', flush=True)\nprint('SyntaxError: bad input', flush=True)\n"
+            "assert False, 'user: not found'")
+        self.assertEqual(self.run_stage("tdd-red", expectedFailure="user: not found")["failure"], "expected")
