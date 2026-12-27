@@ -80,6 +80,40 @@ class TestSkillUpgrade(unittest.TestCase):
         self.assertTrue(self.codex.exists())
         self.assertFalse(self.gemini.exists())
 
+    def test_partial_migration_recovers_reinstalled_legacy_catalog(self):
+        src = REPO_ROOT / "skills"
+        for dest in (self.codex.parent, self.gemini.parent):
+            shutil.copytree(src, dest)
+        partial = ("--only", "skills", "--agents", "codex")
+        self.apply(*partial)
+        self.assertFalse(self.codex.exists())
+        marker = self.state.read_bytes()
+        # 0.7.2 restores every mirror without changing the already-current release record.
+        shutil.copytree(src, self.codex.parent, dirs_exist_ok=True)
+        (self.codex / "notes.md").write_text("keep")
+        self.assertEqual(self.state.read_bytes(), marker)
+        result = self.apply(*partial)
+        self.assertIn("[remove] skill:codex/storage-policy", result)
+        self.assertIn("[kept]", result)
+        self.assertEqual((self.codex / "notes.md").read_text(), "keep")
+        self.assertTrue(self.gemini.exists())
+        self.assertFalse((self.codex.parent / "storage-policy").exists())
+        # A subsequent identical local copy is not a fresh legacy installation.
+        shutil.copytree(src / "storage-policy", self.codex.parent / "storage-policy")
+        self.apply()
+        self.assertTrue((self.codex.parent / "storage-policy/SKILL.md").exists())
+        self.assertFalse(self.gemini.exists())
+
+    def test_full_sync_rechecks_both_partially_migrated_agents_after_rollback(self):
+        src = REPO_ROOT / "skills"
+        self.apply("--only", "skills", "--agents", "codex,gemini")
+        for dest in (self.codex.parent, self.gemini.parent):
+            shutil.copytree(src, dest)
+        self.apply()
+        self.assertFalse(self.codex.exists())
+        self.assertFalse(self.gemini.exists())
+        self.assertTrue((self.home / ".agents/skills/autonomous-dev/SKILL.md").is_file())
+
     def test_shared_root_alias_never_deletes_live_skill(self):
         shutil.copytree(self.src, self.codex)
         shared = self.home / ".agents/skills"

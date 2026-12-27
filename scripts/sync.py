@@ -256,7 +256,7 @@ def _retire_skill_copy(planner: SyncPlanner, agent: str, src: pathlib.Path, prev
             directory.rmdir()
 
 
-def _pending_skill_migrations(state: dict[str, Any]) -> set[str]:
+def _legacy_skill_agents(state: dict[str, Any]) -> set[str]:
     version = state.get("synced_version", "")
     if not version or "skills" not in parse_csv_choice(state.get("components", ""), ALL_COMPONENTS):
         return set()
@@ -264,8 +264,7 @@ def _pending_skill_migrations(state: dict[str, Any]) -> set[str]:
     legacy = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
     if state.get("skill_layout") == "shared" and not (legacy and tuple(map(int, legacy.groups())) < (0, 7, 3)):
         return set()
-    installed = parse_csv_choice(state.get("agents", ""), ALL_AGENTS) & {"codex", "gemini"}
-    return installed - set(state.get("migrated_skill_agents", []))
+    return parse_csv_choice(state.get("agents", ""), ALL_AGENTS) & {"codex", "gemini"}
 
 
 def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
@@ -283,12 +282,20 @@ def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
             planner.copy_tree(sdir, planner.home / ".claude" / "skills" / sdir.name, f"skill:claude/{sdir.name}")
 
     state = _read_json_safe(_state_path(planner.home))
-    migrating = agents & _pending_skill_migrations(state)
+    migrating = agents & _legacy_skill_agents(state)
     if migrating:
         previous = _previous_skills(state.get("synced_sha", ""))
         names = {d.name for d in skill_dirs} | previous.keys()
         for agent in sorted(migrating):
-            for name in sorted(names):
+            candidates = names
+            if agent in state.get("migrated_skill_agents", []):
+                # 0.7.2 can restore every mirror without changing state.json. A single
+                # matching copy created after migration still belongs to the user.
+                candidates = previous.keys() or names
+                private = planner.home / f".{agent}" / "skills"
+                if not all((private / name / "SKILL.md").is_file() for name in candidates):
+                    continue
+            for name in sorted(candidates):
                 if name.casefold() not in (".system", "synced"):
                     _retire_skill_copy(planner, agent, skills_src / name, previous.get(name, {}))
 
@@ -1004,7 +1011,7 @@ def main() -> int:
     render(planner, agents, components)
     if record_release:
         write_harness_state(planner, args.agents, args.only, paired)
-    elif "skills" in components and (migrated := agents & _pending_skill_migrations(prior)):
+    elif "skills" in components and (migrated := agents & _legacy_skill_agents(prior)):
         # A local migration must not claim a new release or overwrite updated MCP ownership.
         path = _state_path(home)
         state = _read_json_safe(path)
