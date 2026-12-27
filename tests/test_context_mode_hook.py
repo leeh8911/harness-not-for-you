@@ -802,8 +802,12 @@ class TestPinAndRendering(unittest.TestCase):
             hooks_json = home / ".codex" / "hooks.json"
             if optional_mcp.sync.tomllib is not None:
                 guard = f"pre_tool_use:{optional_mcp.CTX_GUARD_LABEL}"
-                missing, recorded = optional_mcp.codex_trust_records(home)
-                self.assertCountEqual(missing, ["post_tool_use", "pre_tool_use", guard, "stop"])
+                missing, modified, recorded = optional_mcp.codex_trust_records(home)
+                other = ["pre_tool_use:secret_guard.py", "pre_tool_use:risky_ops_guard.py",
+                         "pre_tool_use:storage_advisor.py", "stop:constraint_diff_gate.py",
+                         "user_prompt_submit:auto_sync.py"]
+                self.assertCountEqual(missing, ["post_tool_use", "pre_tool_use", guard, "stop", *other])
+                self.assertEqual(modified, [])
                 self.assertEqual(recorded, [])
                 data = json.loads(hooks_json.read_text(encoding="utf-8"))["hooks"]
                 lines = {}
@@ -815,17 +819,18 @@ class TestPinAndRendering(unittest.TestCase):
                             lines[key] = f"[hooks.state.'{hooks_json}:{snake}:{gi}:0']\ntrusted_hash = 'sha256:x'\n"
                 config = home / ".codex" / "config.toml"
                 config.write_text("".join(v for k, v in lines.items() if k != guard), encoding="utf-8")
-                missing, recorded = optional_mcp.codex_trust_records(home)
-                self.assertEqual(missing, [guard])
-                self.assertCountEqual(recorded, ["pre_tool_use", "post_tool_use", "stop"])
+                missing, modified, recorded = optional_mcp.codex_trust_records(home)
+                self.assertCountEqual(missing, [guard, *other])
+                self.assertCountEqual(modified, ["pre_tool_use", "post_tool_use", "stop"])
+                self.assertEqual(recorded, [])
                 state_file = home / ".agent-harness" / "state.json"
                 state_file.write_text(json.dumps({**json.loads(state_file.read_text(encoding="utf-8")), "optional_mcp": {NAME: {"agents": ["codex"]}}}), encoding="utf-8")
                 shown = subprocess.run([sys.executable, "-B", str(OPT), "status", "--home", td], capture_output=True, text=True, encoding="utf-8", check=False).stdout
-                self.assertIn("Codex 신뢰 승인 필요: " + guard, shown)
-                self.assertIn("Codex 승인 기록 있음: pre_tool_use,post_tool_use,stop", shown)
-                self.assertIn("modified", shown)
+                self.assertIn(guard, shown)
+                self.assertIn("Codex 승인 해시 불일치 (modified): pre_tool_use,post_tool_use,stop", shown)
                 config.write_text("".join(lines.values()), encoding="utf-8")
-                self.assertEqual(optional_mcp.codex_trust_records(home)[0], [])
+                self.assertCountEqual(optional_mcp.codex_trust_records(home)[0], other)
+                self.assertIn(guard, optional_mcp.codex_trust_records(home)[1])
             claude = home / ".claude" / "settings.json"
             data = json.loads(claude.read_text(encoding="utf-8"))
             data["hooks"]["PreToolUse"].append({"hooks": [{"type": "command", "command": 'node "/x/context-mode/hook.mjs" --agent claude-code'}]})

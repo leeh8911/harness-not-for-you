@@ -55,7 +55,8 @@ python3 scripts/sync.py --apply --backup
 - 백업은 `~/.agent-harness-backups/<timestamp>/`에 자동 저장됩니다.
 - 적용 항목별 동작:
   1. **Instructions**: `base.md + overlays/<agent>.md`를 조합해 각 전역 지침 파일의 `<!-- BEGIN/END AGENT-HARNESS MANAGED -->` 블록에 렌더링합니다.
-  2. **Skills**: `skills/` 하위 8개 스킬을 `~/.agents/skills/` 및 각 에이전트 스킬 디렉터리에 동기화합니다. Antigravity는 `~/.gemini/config/skills.json`의 `entries`로 연결(또는 `~/.gemini/config/skills/` 동기화)합니다.
+  2. **Skills**: Codex와 Gemini CLI는 `~/.agents/skills/`를 공유하고 Claude는 자체 경로에도 복사합니다. Antigravity는 `~/.gemini/config/skills.json`에 공유 폴더의 절대 경로를 한 번만 등록합니다. 이전 설치에서 Codex와 Gemini에 복사한 스킬은 현재 원본이나 마지막 동기화 커밋의 원본과 모든 파일 및 폴더가 일치할 때만 백업 후 제거합니다. 수정한 사본과 링크는 보존하고 `[kept]` 옆에 이유를 표시합니다.
+     일부 에이전트만 선택하면 해당 에이전트의 정리 완료 여부를 따로 기록합니다. 이후 개별 스킬을 직접 복사하면 그 사본은 보존합니다. 전체 동기화 전에 이전 릴리스의 스킬 목록이 모두 다시 나타나면 0.7.2가 사본을 다시 만든 경우로 보고 각 사본을 재검사합니다. 목록 전체를 직접 복사한 경우도 같은 기준을 적용합니다.
   3. **Hooks**: `hooks/core/` 스크립트를 `~/.agent-harness/hooks/`로 복사하고, `hooks/manifests/hooks.registry.json`을 각 에이전트 규격(Claude `settings.json`, Codex `hooks.json`, Gemini `settings.json`, Antigravity `hooks.json`)으로 비파괴 병합합니다.
   4. **MCP**: `mcp/registry.json`에서 각 타깃에 해당하는 서버만 해당 파일(JSON/TOML)에 비파괴 병합합니다.
   5. **T3 Workflows**: `workflows/models.json`의 모델 정의를 주입한 단일 파일 `.ts` 워크플로우를 `~/.t3/workflows/`로 배포합니다.
@@ -76,7 +77,7 @@ python3 -m unittest discover -s tests -v
    - Context7: 원격 URL 사용 시 별도 키 불필요(선택적 `CONTEXT7_API_KEY`)
 2. **네이티브 플러그인 설치**: `plugins/manifest.json`에 기록된 각 에이전트별 공식 설치 명령어 안내 (예: Claude `/plugin install ...`, Codex `/plugins`, Antigravity `agy plugin install ...`).
 3. **RTK(선택)**: `rtk --version`이 `1.2.0` 이상인지 확인하고, 필요 시 `hooks/rtk-wrapper.sh`를 활성화합니다.
-4. **선택 MCP(context-mode, 기본 꺼짐)**: 필요할 때만 `scripts/optional_mcp.py enable context-mode`(미리보기) → `--apply` → `verify` 순서로 켭니다. 하네스 훅 브리지(`context_mode_hook.py`)는 릴리스와 함께 설치되지만, 켠 에이전트에서 하네스가 쓴 MCP 항목이 수정 없이 남아 있을 때만 동작합니다. Codex에서는 브리지와 `ctx_execute`용 위험 명령 가드의 승인 상태를 직접 확인합니다. `status`는 승인 기록의 유무만 확인하므로 훅이 바뀌면 기존 기록이 있어도 다시 승인이 필요할 수 있습니다. 업스트림 `context-mode setup`은 쓰지 않습니다. 절차, 에이전트별 동작, 세션 통계와 보고용 `--report` 옵션은 `docs/context-mode.md`를 봅니다. Windows와 WSL은 각각 켭니다.
+4. **선택 MCP(context-mode, 기본 꺼짐)**: 필요할 때만 `scripts/optional_mcp.py enable context-mode`(미리보기) → `--apply` → `verify` 순서로 켭니다. 하네스 훅 브리지(`context_mode_hook.py`)는 릴리스와 함께 설치되지만, 켠 에이전트에서 하네스가 쓴 MCP 항목이 수정 없이 남아 있을 때만 동작합니다. Codex에서는 브리지와 `ctx_execute`용 위험 명령 가드의 승인 상태를 직접 확인합니다. `status`는 현재 명령 훅의 해시와 승인 기록을 대조합니다. 기록이 없거나 해시가 일치하지 않으면 Codex에서 해당 훅을 검토하고 다시 승인합니다. 업스트림 `context-mode setup`은 쓰지 않습니다. 절차, 에이전트별 동작, 세션 통계와 보고용 `--report` 옵션은 `docs/context-mode.md`를 봅니다. Windows와 WSL은 각각 켭니다.
 5. **세션 재시작**: Claude Code / Codex / T3 Code는 세션 시작 시 훅·설정을 스냅샷하므로 새 세션에서 적용 여부를 확인합니다.
 
 ---
