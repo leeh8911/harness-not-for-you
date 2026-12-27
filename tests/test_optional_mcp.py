@@ -63,6 +63,37 @@ def manual_entry():
     return {"command": "npx", "args": ["-y", "context-mode@2.2.19", "server"], "env": {"CTX_DEBUG": "1"}}
 
 
+class TestCodexHookTrust(unittest.TestCase):
+    @unittest.skipUnless(tomllib, "TOML reader required")
+    def test_status_distinguishes_reused_slots_from_approved_and_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            self.assertEqual(run(OPT, "enable", NAME, "--agents", "codex", "--home", td, "--apply").returncode, 0)
+            path = home / ".codex/hooks.json"
+            groups = json.loads(path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+            handler = groups[0]["hooks"][0]
+            digest = optional_mcp.codex_hook_hash("pre_tool_use", groups[0]["matcher"], handler)
+            config = home / ".codex/config.toml"
+            with config.open("a", encoding="utf-8") as fh:
+                for idx in (0, 1):
+                    key = json.dumps(f"{path}:pre_tool_use:{idx}:0")
+                    fh.write(f'\n[hooks.state.{key}]\ntrusted_hash = "{digest}"\n')
+            before = config.read_bytes()
+            result = run(OPT, "status", "--home", td)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("승인 해시 일치: pre_tool_use:secret_guard.py", result.stdout)
+            self.assertIn("불일치 (modified): pre_tool_use:risky_ops_guard.py", result.stdout)
+            self.assertIn("신뢰 승인 필요", result.stdout)
+            self.assertEqual(config.read_bytes(), before)
+
+    def test_codex_normalized_hash(self):
+        handler = {"type": "command", "command": "echo hello", "timeout": 10}
+        self.assertEqual(optional_mcp.codex_hook_hash("pre_tool_use", "Bash", handler),
+                         "sha256:3e66ee1e131f503799be12caffe001862009f9a15d2c229ee55aa3dc272f779f")
+        self.assertEqual(optional_mcp.codex_hook_hash("stop", None, handler),
+                         optional_mcp.codex_hook_hash("stop", "ignored", {**handler, "async": False}))
+
+
 class TestRegistryContract(unittest.TestCase):
     def test_context_mode_is_opt_in_pinned_and_mcp_only(self):
         spec = json.loads((REPO_ROOT / "mcp" / "registry.json").read_text(encoding="utf-8"))["servers"][NAME]

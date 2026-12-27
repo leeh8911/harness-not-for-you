@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -110,6 +111,8 @@ class SyncPlanner:
             changed = True
         else:
             for item in src_dir.rglob("*"):
+                if "__pycache__" in item.relative_to(src_dir).parts:
+                    continue
                 if item.is_file():
                     rel = item.relative_to(src_dir)
                     dst_item = dst_dir / rel
@@ -126,7 +129,7 @@ class SyncPlanner:
         if self.apply:
             self._backup_file(dst_dir)
             dst_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
 
 
 def render_managed_markdown(existing: str | None, body: str) -> str:
@@ -162,6 +165,43 @@ def render_instructions(planner: SyncPlanner, agents: set[str]) -> None:
         planner.write_text(target_path, rendered, f"instructions:{agent_name}")
 
 
+def _linked(path: pathlib.Path) -> bool:
+    # Windows junctions are reparse points even on Python versions without is_junction().
+    return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _retire_skill_copy(planner: SyncPlanner, agent: str, src: pathlib.Path) -> None:
+    """Only retire exact, unmodified mirrors from an existing harness installation."""
+    dst = planner.home / f".{agent}" / "skills" / src.name
+    if not dst.is_dir() or any(_linked(d) for d in (dst.parent.parent, dst.parent, dst)):
+        return
+    # Compare one level at a time, never descending through a link or into extra local content.
+    files, dirs = [], [dst]
+    for directory in dirs:
+        original = src / directory.relative_to(dst)
+        if {f.name for f in directory.iterdir()} != {f.name for f in original.iterdir()}:
+            return
+        for entry in original.iterdir():
+            copy = directory / entry.name
+            if _linked(copy) or _linked(entry):
+                return
+            if entry.is_dir() and copy.is_dir():
+                dirs.append(copy)
+            elif entry.is_file() and copy.is_file() and entry.read_bytes() == copy.read_bytes():
+                files.append(copy)
+            else:
+                return
+    label = f"skill:{agent}/{src.name}"
+    planner.actions.append(f"[remove] {label}: {dst}")
+    planner.changes.append(label)
+    if planner.apply:
+        planner._backup_file(dst)
+        for file in files:
+            file.unlink()
+        for directory in reversed(dirs):
+            directory.rmdir()
+
+
 def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
     skills_src = REPO_ROOT / "skills"
     skill_dirs = sorted(p for p in skills_src.iterdir() if p.is_dir() and (p / "SKILL.md").exists())
@@ -171,17 +211,19 @@ def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
     for sdir in skill_dirs:
         planner.copy_tree(sdir, shared_root / sdir.name, f"skill:shared/{sdir.name}")
 
-    # 2. Mirror managed skills into per-agent skill dirs (never touching synced/ or .system/)
-    agent_skill_dirs: list[tuple[str, pathlib.Path]] = [
-        ("claude", planner.home / ".claude" / "skills"),
-        ("codex", planner.home / ".codex" / "skills"),
-        ("gemini", planner.home / ".gemini" / "skills"),
-    ]
-    for agent_name, root in agent_skill_dirs:
-        if agent_name not in agents:
-            continue
+    # Only Claude needs a private mirror. Codex and Gemini discover the shared directory.
+    if "claude" in agents:
         for sdir in skill_dirs:
-            planner.copy_tree(sdir, root / sdir.name, f"skill:{agent_name}/{sdir.name}")
+            planner.copy_tree(sdir, planner.home / ".claude" / "skills" / sdir.name, f"skill:claude/{sdir.name}")
+
+    state = _read_json_safe(_state_path(planner.home))
+    if (state.get("synced_version") and "skill_layout" not in state
+            and "skills" in parse_csv_choice(state.get("components", ""), ALL_COMPONENTS)):
+        installed = parse_csv_choice(state.get("agents", ""), ALL_AGENTS)
+        for agent in sorted(agents & installed & {"codex", "gemini"}):
+            for sdir in skill_dirs:
+                if sdir.name not in (".system", "synced"):
+                    _retire_skill_copy(planner, agent, sdir)
 
     # 3. For Antigravity, register ~/.agents/skills natively in ~/.gemini/config/skills.json
     if "antigravity" in agents:
@@ -190,10 +232,17 @@ def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
         entries = data.get("entries")
         if not isinstance(entries, list):
             entries = []
-        target_entry = {"path": "~/.agents/skills"}
-        if not any(isinstance(e, dict) and e.get("path") == "~/.agents/skills" for e in entries):
-            entries.append(target_entry)
-        data["entries"] = entries
+        target = str(shared_root.absolute())
+        updated = []
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("path") == "~/.agents/skills":
+                entry = {**entry, "path": target}
+                if entry in entries or entry in updated:
+                    continue
+            updated.append(entry)
+        if not any(isinstance(e, dict) and e.get("path") == target for e in updated):
+            updated.append({"path": target})
+        data["entries"] = updated
         planner.write_text(
             skills_json_path,
             json.dumps(data, indent=2, ensure_ascii=False) + "\n",
@@ -240,6 +289,35 @@ def _is_managed_hook_group(group: Any) -> bool:
     return False
 
 
+def _merge_codex_hooks(existing: list, generated: list) -> list:
+    """Trust keys contain the group index. Refresh in place and append new groups."""
+    pending = generated.copy()
+    result = []
+    for group in existing:
+        if not _is_managed_hook_group(group):
+            result.append(group)
+            continue
+        # Match exact groups first, then updates to a script with the same matcher.
+        if group in pending:
+            pending.remove(group)
+            result.append(group)
+            continue
+        for index, candidate in enumerate(pending):
+            if (candidate.get("matcher") == group.get("matcher")
+                    and _hook_script(candidate) == _hook_script(group)):
+                result.append(pending.pop(index))
+                break
+    return result + pending
+
+
+def _hook_script(group: dict) -> str | None:
+    for handler in group.get("hooks", []):
+        match = re.search(r'[/\\]([\w-]+\.py)\b', handler.get("command", ""))
+        if match:
+            return match.group(1)
+    return None
+
+
 def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
     hooks_src = REPO_ROOT / "hooks" / "core"
     hooks_dst = planner.home / ".agent-harness" / "hooks"
@@ -252,7 +330,7 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
     event_map = {
         "claude": {"session_start": "SessionStart", "pre_tool": "PreToolUse", "post_tool": "PostToolUse", "stop": "Stop", "usage_stop": "Stop"},
         "codex": {"session_start": "UserPromptSubmit", "pre_tool": "PreToolUse", "post_tool": "PostToolUse", "stop": "Stop", "usage_stop": "Stop"},
-        "gemini": {"session_start": "SessionStart", "pre_tool": "BeforeTool", "post_tool": "AfterTool", "stop": "Stop", "usage_stop": "SessionEnd"},
+        "gemini": {"session_start": "SessionStart", "pre_tool": "BeforeTool", "post_tool": "AfterTool", "stop": "AfterAgent", "usage_stop": "SessionEnd"},
     }
     target_paths = {
         "claude": planner.home / ".claude" / "settings.json",
@@ -269,6 +347,16 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
         if not isinstance(hooks_obj, dict):
             hooks_obj = {}
 
+        if agent_name == "gemini" and isinstance(hooks_obj.get("Stop"), list):
+            remaining = [g for g in hooks_obj["Stop"] if not (
+                _is_managed_hook_group(g) and _hook_script(g) == "constraint_diff_gate.py"
+                and len(g.get("hooks", [])) == 1
+            )]
+            if remaining:
+                hooks_obj["Stop"] = remaining
+            else:
+                del hooks_obj["Stop"]
+
         phases_by_event: dict[str, set[str]] = {}
         for phase, ev_name in event_map[agent_name].items():
             phases_by_event.setdefault(ev_name, set()).add(phase)
@@ -277,7 +365,7 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
             if not isinstance(existing_list, list):
                 existing_list = []
             # Keep user's non-managed hooks intact, replace managed entries cleanly
-            preserved = [g for g in existing_list if not _is_managed_hook_group(g)]
+            generated = []
             for hdef in hook_defs:
                 if hdef["phase"] not in phases or agent_name not in hdef.get("agents", ALL_HOOK_AGENTS):
                     continue
@@ -298,8 +386,11 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
                 matcher = hdef.get("matchers", {}).get(agent_name)
                 if matcher:
                     group["matcher"] = matcher
-                preserved.append(group)
-            hooks_obj[ev_name] = preserved
+                generated.append(group)
+            if agent_name == "codex":
+                hooks_obj[ev_name] = _merge_codex_hooks(existing_list, generated)
+            else:
+                hooks_obj[ev_name] = [g for g in existing_list if not _is_managed_hook_group(g)] + generated
 
         data["hooks"] = hooks_obj
         planner.write_text(
@@ -758,6 +849,8 @@ def write_harness_state(planner: SyncPlanner, agents_arg: str, components_arg: s
         "python_bin": planner.python_bin,
         "auto_sync_ttl_sec": int(existing.get("auto_sync_ttl_sec", 300)),
     }
+    if "skills" in parse_csv_choice(components_arg, ALL_COMPONENTS):
+        core_fields["skill_layout"] = "shared"
     if paired or existing.get("paired"):
         core_fields["paired"] = True
     unchanged_core = all(existing.get(k) == v for k, v in core_fields.items())
@@ -845,6 +938,11 @@ def main() -> int:
     render(planner, agents, components)
     if record_release:
         write_harness_state(planner, args.agents, args.only, paired)
+    elif "skills" in components and {"codex", "gemini"} <= agents and "skill_layout" not in prior:
+        # A local migration must not claim a new release or overwrite updated MCP ownership.
+        path = _state_path(home)
+        state = {**_read_json_safe(path), "skill_layout": "shared"}
+        planner.write_text(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n", "state:skill-layout")
     if apply or args.check:
         check = planner
         if apply:

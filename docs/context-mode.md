@@ -25,7 +25,7 @@ python3 scripts/optional_mcp.py enable context-mode            # 1. 미리보기
 python3 scripts/optional_mcp.py enable context-mode --apply    # 2. 적용 (변경 파일 백업)
 python3 scripts/optional_mcp.py verify context-mode            # 3. 등록, 훅 연결, 중복 훅 부재, 실제 MCP 호출, 공식 훅 발동 확인
 python3 scripts/optional_mcp.py disable context-mode --apply   # 되돌리기 (하네스가 쓴 항목만 제거)
-python3 scripts/optional_mcp.py status                          # 에이전트별 켜짐, 설치 상태, 훅 연결, Codex 승인 기록 유무
+python3 scripts/optional_mcp.py status                          # 에이전트별 켜짐, 설치 상태, 훅 연결, Codex 승인 해시 일치 여부
 python3 scripts/optional_mcp.py stats                           # 이 세션의 누적, 이번 응답, 표식 이후 (--mark/--since 작업명, --session ID, --json)
 ```
 
@@ -76,7 +76,7 @@ python3 scripts/optional_mcp.py stats                           # 이 세션의 
 
 **Codex 훅 승인 확인.** MCP 도구가 정상 작동해도 Codex가 기록용 훅을 실행하지 않으면 세션 기록은 생기지 않습니다. 동기화 후 각 환경의 Codex에서 브리지 3개와 `ctx` 위험 명령 가드 1개의 명령과 승인 상태를 확인합니다. 하네스는 사용자를 대신해 승인하지 않습니다.
 
-- `status`와 `verify`는 등록 위치에 `trusted_hash`가 있는지 확인합니다. 같은 위치에 다른 훅이 등록되면 이전 승인 기록이 남아 있을 수 있습니다. 두 명령은 현재 해시와의 일치 여부를 판정하지 않습니다. `verify`는 같은 그룹에 브리지 핸들러가 중복 등록된 경우도 알려 줍니다.
+- `status`와 `verify`는 Codex 0.180의 명령 훅 정규화 방식으로 현재 해시를 계산하고 `hooks.state`의 `trusted_hash`와 비교합니다. 승인 기록이 없거나 해시가 다른 경우에는 Codex에서 해당 명령을 검토하고 승인합니다. 두 명령은 승인 기록을 변경하지 않습니다. `verify`는 같은 그룹에 브리지 핸들러가 중복 등록된 경우도 알려 줍니다.
 - 실제 상태는 해당 작업 폴더에서 Codex의 훅 목록(`hooks/list`의 `trustStatus`)으로 확인합니다. 아직 승인하지 않은 훅은 `untrusted`, 승인 후 정의가 바뀐 훅은 `modified`로 표시되며 두 경우 모두 실행되지 않습니다. 위험 명령 가드도 실행되지 않으면 `ctx_execute`와 `ctx_batch`에 이 가드의 검사가 적용되지 않습니다. 기존 `secret_guard`는 별도 훅입니다.
 - 승인 상태가 정상인데 기록이 없으면 실제 도구 이름과 훅의 `matcher`, 훅 입력의 `session_id`, `~/.agent-harness/context-mode/`의 해당 세션 파일을 순서대로 대조합니다. Codex 브리지는 `PreToolUse`에서 세션 기록을 만들 수 있고 `PostToolUse`에서 `mcp__context_mode__ctx_*` 호출을 기록합니다. `Stop`은 기존 기록에 응답 경계만 추가합니다. 첫 기록이 생기면 응답이 끝나기 전에도 조회할 수 있습니다. `stats --mark`는 기존 세션에만 표식을 추가합니다.
 

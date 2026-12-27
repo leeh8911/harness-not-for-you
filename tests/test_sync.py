@@ -1,5 +1,6 @@
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,68 @@ VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.py"
 
 
 class TestSync(unittest.TestCase):
+    def test_retire_only_unedited_legacy_mirrors_and_back_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            cmd = [sys.executable, "-B", str(SYNC_SCRIPT), "--home", td]
+            state = home / ".agent-harness/state.json"
+            state.parent.mkdir()
+            state.write_text(json.dumps({"agents": "all", "components": "all", "synced_version": "0.7.2"}))
+            src = REPO_ROOT / "skills"
+            codex = home / ".codex/skills"
+            gemini = home / ".gemini/skills"
+            for root in (codex, gemini):
+                for name in ("fluent-korean", "storage-policy"):
+                    shutil.copytree(src / name, root / name)
+            (codex / "storage-policy/SKILL.md").write_text("local edits")
+            (gemini / "storage-policy/notes").write_text("local notes")
+            for name in (".system", "mine"):
+                shutil.copytree(src / "fluent-korean", codex / name)
+            preview = subprocess.run([*cmd, "--dry-run"], capture_output=True, check=True)
+            self.assertEqual(preview.stdout.count(b"[remove]"), 2)
+            self.assertTrue((codex / "fluent-korean").is_dir())
+            subprocess.run([*cmd, "--apply", "--backup"], capture_output=True, check=True)
+            for root in (codex, gemini):
+                self.assertFalse((root / "fluent-korean").exists())
+                path = root.relative_to(home) / "fluent-korean/SKILL.md"
+                self.assertTrue(list((home / ".agent-harness-backups").glob(f"*/{path.as_posix()}")))
+            for name in (".system", "mine"):
+                self.assertTrue((codex / name / "SKILL.md").exists())
+            self.assertEqual((codex / "storage-policy/SKILL.md").read_text(), "local edits")
+            self.assertEqual((gemini / "storage-policy/notes").read_text(), "local notes")
+            for dest in (".agents", ".claude"):
+                self.assertTrue((home / dest / "skills/fluent-korean/SKILL.md").exists())
+            # A matching local copy created after migration belongs to the user.
+            shutil.copytree(src / "fluent-korean", codex / "fluent-korean")
+            subprocess.run([*cmd, "--check"], capture_output=True, check=True)
+
+    def test_hook_migration_and_path_upgrade_preserve_user_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            cmd = [sys.executable, "-B", str(SYNC_SCRIPT), "--home", td, "--apply"]
+            subprocess.run(cmd, capture_output=True, check=True)
+            codex = home / ".codex/hooks.json"
+            gemini = home / ".gemini/settings.json"
+            skills = home / ".gemini/config/skills.json"
+            custom = {"hooks": [{"type": "command", "command": "echo custom"}]}
+            data = json.loads(codex.read_text(encoding="utf-8"))
+            groups = data["hooks"]["PreToolUse"]
+            new = groups.pop(2)
+            groups.insert(2, custom)
+            groups.reverse()
+            codex.write_text(json.dumps(data))
+            old = {"hooks": [{"command": "python .agent-harness/hooks/constraint_diff_gate.py --event Stop"}]}
+            gemini.write_text(json.dumps({"hooks": {"Stop": [old, custom]}}))
+            target = {"path": str(home / ".agents/skills")}
+            other = {"path": "/custom"}
+            skills.write_text(json.dumps({"entries": [other, {"path": "~/.agents/skills"}, target]}))
+            subprocess.run(cmd, capture_output=True, check=True)
+            self.assertEqual(json.loads(codex.read_text(encoding="utf-8"))["hooks"]["PreToolUse"], groups + [new])
+            hooks = json.loads(gemini.read_text(encoding="utf-8"))["hooks"]
+            self.assertEqual(hooks["Stop"], [custom])
+            self.assertIn("--event AfterAgent", hooks["AfterAgent"][0]["hooks"][0]["command"])
+            self.assertEqual(json.loads(skills.read_text(encoding="utf-8"))["entries"], [other, target])
+
     def test_partial_sync_preserves_full_scope_and_unmanaged_files(self):
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)
@@ -110,7 +173,9 @@ class TestSync(unittest.TestCase):
 
             # Verify Antigravity skills.json & hooks.json & workflows
             ag_skills = json.loads((home / ".gemini" / "config" / "skills.json").read_text(encoding="utf-8"))
-            self.assertTrue(any(e.get("path") == "~/.agents/skills" for e in ag_skills["entries"]))
+            self.assertEqual(ag_skills["entries"], [{"path": str(home / ".agents/skills")}])
+            for name in (".codex", ".gemini"):
+                self.assertFalse((home / name / "skills/autonomous-dev").exists())
             self.assertTrue((home / ".t3" / "workflows" / "autonomous-dev.ts").exists())
             self.assertTrue((home / ".t3" / "workflows" / "cross-review.ts").exists())
             self.assertTrue((home / ".t3" / "workflows" / "root-cause-fix.ts").exists())

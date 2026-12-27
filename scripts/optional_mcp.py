@@ -9,6 +9,7 @@ plugins and instruction files are never touched.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -134,25 +135,61 @@ def hook_duplicates(home: pathlib.Path, agent: str) -> list[str]:
 CTX_GUARD_LABEL = "위험 명령 가드(ctx)"
 
 
-def codex_trust_records(home: pathlib.Path) -> tuple[list[str], list[str]] | None:
-    """Separate absent and recorded hashes. A reused slot can point to a modified hook."""
+def codex_hook_hash(event: str, matcher: str | None, handler: dict[str, Any]) -> str:
+    """Match Codex 0.180 command hook normalization (hooks/src/engine/discovery.rs)
+    and config/src/fingerprint.rs. Each handler has a separate identity."""
+    command = handler["command"]
+    if os.name == "nt":
+        command = handler.get("commandWindows", handler.get("command_windows")) or command
+    normalized = {
+        "type": "command", "command": command, "timeout": max(1, handler.get("timeout", 600)),
+        "async": handler.get("async", False),
+    }
+    if handler.get("statusMessage") is not None:
+        normalized["statusMessage"] = handler["statusMessage"]
+    if handler.get("onFailure") is not None:
+        normalized["onFailure"] = handler["onFailure"]
+    if handler.get("includeWorkspaceRoots"):
+        normalized["includeWorkspaceRoots"] = True
+    limit = handler.get("additionalContextLimit")
+    if limit not in (None, 2500) and event != "stop":
+        normalized["additionalContextLimit"] = limit
+    identity = {"event_name": event, "hooks": [normalized]}
+    if matcher is not None and event in ("pre_tool_use", "post_tool_use"):
+        identity["matcher"] = matcher
+    payload = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+
+def codex_trust_records(home: pathlib.Path) -> tuple[list[str], list[str], list[str]] | None:
+    """Separate missing, modified and matching trust records for harness hooks."""
     cfg, hooks_path = home / ".codex" / "config.toml", home / ".codex" / "hooks.json"
     try:
         trusted = sync._toml_load(cfg.read_text(encoding="utf-8"), cfg).get("hooks", {}).get("state", {}) if cfg.exists() else {}
         hooks = sync._read_json_safe(hooks_path).get("hooks", {})
     except (ValueError, OSError):
         return None
-    missing, recorded = [], []
-    for ev, snake in (("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use"), ("Stop", "stop")):
+    missing, modified, matched = [], [], []
+    for ev, snake in (("PreToolUse", "pre_tool_use"), ("PostToolUse", "post_tool_use"),
+                      ("Stop", "stop"), ("UserPromptSubmit", "user_prompt_submit")):
         for gi, group in enumerate(hooks.get(ev, [])):
             for hi, handler in enumerate(group.get("hooks", [])):
                 command = str(handler.get("command", ""))
                 label = snake if "context_mode_hook.py" in command else (
                     f"{snake}:{CTX_GUARD_LABEL}" if "risky_ops_guard.py" in command and "context_mode__ctx" in str(group.get("matcher", "")) else None)
-                if label:
-                    state = trusted.get(f"{hooks_path}:{snake}:{gi}:{hi}", {})
-                    (recorded if state.get("trusted_hash") else missing).append(label)
-    return missing, recorded
+                if not label and "agent-harness" in command:
+                    label = f"{snake}:{sync._hook_script({'hooks': [handler]}) or gi}"
+                if not label:
+                    continue
+                state = trusted.get(f"{hooks_path}:{snake}:{gi}:{hi}", {})
+                approved = state.get("trusted_hash")
+                if not approved:
+                    missing.append(label)
+                elif approved != codex_hook_hash(snake, group.get("matcher"), handler):
+                    modified.append(label)
+                else:
+                    matched.append(label)
+    return missing, modified, matched
 
 
 def show_codex_trust(home: pathlib.Path) -> None:
@@ -160,13 +197,15 @@ def show_codex_trust(home: pathlib.Path) -> None:
     if records is None:
         print("  Codex 훅 승인 기록을 읽지 못했습니다. Codex에서 현재 상태를 확인하세요.")
         return
-    missing, recorded = records
+    missing, modified, matched = records
     if missing:
         print(f"  Codex 신뢰 승인 필요: {','.join(missing)} (승인 전에는 실행되지 않음)")
-        if any(CTX_GUARD_LABEL in label for label in missing):
-            print("  경고: 승인 전에는 Codex의 ctx_execute와 ctx_batch가 위험 명령 검사를 받지 않습니다.")
-    if recorded:
-        print(f"  Codex 승인 기록 있음: {','.join(recorded)} (현재 해시 일치 여부는 Codex에서 확인하세요. modified 상태에서는 실행되지 않습니다.)")
+    if modified:
+        print(f"  Codex 승인 해시 불일치 (modified): {','.join(modified)} (훅 내용을 확인한 뒤 다시 승인하세요.)")
+    if any(CTX_GUARD_LABEL in label for label in missing + modified):
+        print("  경고: 승인 전에는 Codex의 ctx_execute와 ctx_batch가 위험 명령 검사를 받지 않습니다.")
+    if matched:
+        print(f"  Codex 승인 해시 일치: {','.join(matched)}")
 
 
 class McpProbe:
