@@ -55,7 +55,7 @@ python3 scripts/sync.py --apply --backup
 - 백업은 `~/.agent-harness-backups/<timestamp>/`에 자동 저장됩니다.
 - 적용 항목별 동작:
   1. **Instructions**: `base.md + overlays/<agent>.md`를 조합해 각 전역 지침 파일의 `<!-- BEGIN/END AGENT-HARNESS MANAGED -->` 블록에 렌더링합니다.
-  2. **Skills**: Codex와 Gemini CLI는 `~/.agents/skills/`를 공유하고 Claude는 자체 경로에도 복사합니다. Antigravity는 `~/.gemini/config/skills.json`에 공유 폴더의 절대 경로를 등록합니다. 이전 설치에서 Codex와 Gemini에 복사한 스킬은 원본과 모든 파일 및 폴더가 일치할 때만 제거합니다. 수정한 사본과 추가 파일이 있는 폴더, 링크는 보존합니다.
+  2. **Skills**: Codex와 Gemini CLI는 `~/.agents/skills/`를 공유하고 Claude는 자체 경로에도 복사합니다. Antigravity는 `~/.gemini/config/skills.json`에 공유 폴더의 절대 경로를 한 번만 등록합니다. 이전 설치에서 Codex와 Gemini에 복사한 스킬은 현재 원본이나 마지막 동기화 커밋의 원본과 모든 파일 및 폴더가 일치할 때만 백업 후 제거합니다. 수정한 사본과 링크는 보존하고 `[kept]` 옆에 이유를 표시합니다. 일부 에이전트만 선택하면 해당 에이전트의 정리 완료 여부를 따로 기록합니다.
   3. **Hooks**: `hooks/core/` 스크립트를 `~/.agent-harness/hooks/`로 복사하고, `hooks/manifests/hooks.registry.json`을 각 에이전트 규격(Claude `settings.json`, Codex `hooks.json`, Gemini `settings.json`, Antigravity `hooks.json`)으로 비파괴 병합합니다.
   4. **MCP**: `mcp/registry.json`에서 각 타깃에 해당하는 서버만 해당 파일(JSON/TOML)에 비파괴 병합합니다.
   5. **T3 Workflows**: `workflows/models.json`의 모델 정의를 주입한 단일 파일 `.ts` 워크플로우를 `~/.t3/workflows/`로 배포합니다.

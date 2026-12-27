@@ -58,8 +58,8 @@ class SyncPlanner:
         self.opt_in: dict[str, dict[str, Any]] | None = None
         self.releasing = False  # an ownership record is being dropped: write it after the files
 
-    def _backup_file(self, path: pathlib.Path) -> None:
-        if not self.backup or not path.exists():
+    def _backup_file(self, path: pathlib.Path, *, required: bool = False) -> None:
+        if not (self.backup or required) or not path.exists():
             return
         try:
             rel = path.relative_to(self.home)
@@ -170,36 +170,102 @@ def _linked(path: pathlib.Path) -> bool:
     return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _retire_skill_copy(planner: SyncPlanner, agent: str, src: pathlib.Path) -> None:
+def _previous_skills(sha: str) -> dict[str, dict[str, str]]:
+    """List original file blobs and directories without checking out an old release."""
+    if not re.fullmatch(r"[0-9a-fA-F]+", sha):
+        return {}
+    try:
+        tree = subprocess.check_output(
+            ["git", "ls-tree", "-rtz", f"{sha}:skills"], cwd=REPO_ROOT, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    skills: dict[str, dict[str, str]] = {}
+    for row in tree.split(b"\0"):
+        if not row:
+            continue
+        metadata, path = row.split(b"\t", 1)
+        mode, kind, oid = metadata.decode("ascii").split()
+        name, _, rel = path.decode("utf-8", "surrogateescape").partition("/")
+        if rel and pathlib.Path(name).name == name and name not in (".", ".."):
+            # A link or submodule can never match an ordinary file or directory.
+            skills.setdefault(name, {})[rel] = "" if kind == "tree" else (
+                oid if mode.startswith("100") else "unsupported"
+            )
+    return {name: tree for name, tree in skills.items() if "SKILL.md" in tree}
+
+
+def _matches_previous(dst: pathlib.Path, files: list[pathlib.Path], dirs: list[pathlib.Path],
+                      previous: dict[str, str]) -> bool:
+    if not previous or len(previous) != len(files) + len(dirs) - 1:
+        return False
+    if any(previous.get(d.relative_to(dst).as_posix()) != "" for d in dirs[1:]):
+        return False
+    if not files:
+        return False
+    try:
+        blobs = subprocess.check_output(
+            ["git", "hash-object", "--no-filters", "--", *files], cwd=REPO_ROOT, stderr=subprocess.DEVNULL,
+        ).decode("ascii").splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return blobs == [previous.get(f.relative_to(dst).as_posix()) for f in files]
+
+
+def _retire_skill_copy(planner: SyncPlanner, agent: str, src: pathlib.Path, previous: dict[str, str]) -> None:
     """Only retire exact, unmodified mirrors from an existing harness installation."""
     dst = planner.home / f".{agent}" / "skills" / src.name
-    if not dst.is_dir() or any(_linked(d) for d in (dst.parent.parent, dst.parent, dst)):
+    shared = planner.home / ".agents" / "skills" / src.name
+    if not dst.exists():
         return
-    # Compare one level at a time, never descending through a link or into extra local content.
+    if dst.resolve() == shared.resolve():
+        planner.actions.append(f"[kept] {dst}: shares the active skill path")
+        return
+    if not dst.is_dir() or any(_linked(d) for d in (dst.parent.parent, dst.parent, dst)):
+        planner.actions.append(f"[kept] {dst}: linked path or not a directory")
+        return
+    # A match must cover a complete release, never a mix of old and new files.
+    current = src.is_dir() and not _linked(src)
     files, dirs = [], [dst]
     for directory in dirs:
         original = src / directory.relative_to(dst)
-        if {f.name for f in directory.iterdir()} != {f.name for f in original.iterdir()}:
-            return
-        for entry in original.iterdir():
-            copy = directory / entry.name
-            if _linked(copy) or _linked(entry):
+        entries = list(directory.iterdir())
+        current = current and {f.name for f in entries} == {f.name for f in original.iterdir()}
+        for copy in entries:
+            entry = original / copy.name
+            if _linked(copy) or not (copy.is_dir() or copy.is_file()):
+                planner.actions.append(f"[kept] {dst}: link or special file")
                 return
-            if entry.is_dir() and copy.is_dir():
+            if copy.is_dir():
                 dirs.append(copy)
-            elif entry.is_file() and copy.is_file() and entry.read_bytes() == copy.read_bytes():
-                files.append(copy)
+                current = current and not _linked(entry) and entry.is_dir()
             else:
-                return
+                files.append(copy)
+                current = current and not _linked(entry) and entry.is_file() and entry.read_bytes() == copy.read_bytes()
+    if not current and not _matches_previous(dst, files, dirs, previous):
+        planner.actions.append(f"[kept] {dst}: local changes or previous release unavailable")
+        return
     label = f"skill:{agent}/{src.name}"
     planner.actions.append(f"[remove] {label}: {dst}")
     planner.changes.append(label)
     if planner.apply:
-        planner._backup_file(dst)
+        planner._backup_file(dst, required=True)
         for file in files:
             file.unlink()
         for directory in reversed(dirs):
             directory.rmdir()
+
+
+def _pending_skill_migrations(state: dict[str, Any]) -> set[str]:
+    version = state.get("synced_version", "")
+    if not version or "skills" not in parse_csv_choice(state.get("components", ""), ALL_COMPONENTS):
+        return set()
+    # Legacy versions recreate private mirrors but preserve unknown state fields.
+    legacy = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+    if state.get("skill_layout") == "shared" and not (legacy and tuple(map(int, legacy.groups())) < (0, 7, 3)):
+        return set()
+    installed = parse_csv_choice(state.get("agents", ""), ALL_AGENTS) & {"codex", "gemini"}
+    return installed - set(state.get("migrated_skill_agents", []))
 
 
 def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
@@ -217,13 +283,14 @@ def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
             planner.copy_tree(sdir, planner.home / ".claude" / "skills" / sdir.name, f"skill:claude/{sdir.name}")
 
     state = _read_json_safe(_state_path(planner.home))
-    if (state.get("synced_version") and "skill_layout" not in state
-            and "skills" in parse_csv_choice(state.get("components", ""), ALL_COMPONENTS)):
-        installed = parse_csv_choice(state.get("agents", ""), ALL_AGENTS)
-        for agent in sorted(agents & installed & {"codex", "gemini"}):
-            for sdir in skill_dirs:
-                if sdir.name not in (".system", "synced"):
-                    _retire_skill_copy(planner, agent, sdir)
+    migrating = agents & _pending_skill_migrations(state)
+    if migrating:
+        previous = _previous_skills(state.get("synced_sha", ""))
+        names = {d.name for d in skill_dirs} | previous.keys()
+        for agent in sorted(migrating):
+            for name in sorted(names):
+                if name.casefold() not in (".system", "synced"):
+                    _retire_skill_copy(planner, agent, skills_src / name, previous.get(name, {}))
 
     # 3. For Antigravity, register ~/.agents/skills natively in ~/.gemini/config/skills.json
     if "antigravity" in agents:
@@ -235,10 +302,12 @@ def sync_skills(planner: SyncPlanner, agents: set[str]) -> None:
         target = str(shared_root.absolute())
         updated = []
         for entry in entries:
-            if isinstance(entry, dict) and entry.get("path") == "~/.agents/skills":
-                entry = {**entry, "path": target}
-                if entry in entries or entry in updated:
-                    continue
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                path = pathlib.Path(entry["path"].replace("\\", "/"))
+                if path in (pathlib.Path("~/.agents/skills"), pathlib.Path(".agents/skills"), shared_root):
+                    entry = {**entry, "path": target}
+                    if entry in updated:
+                        continue
             updated.append(entry)
         if not any(isinstance(e, dict) and e.get("path") == target for e in updated):
             updated.append({"path": target})
@@ -292,22 +361,17 @@ def _is_managed_hook_group(group: Any) -> bool:
 def _merge_codex_hooks(existing: list, generated: list) -> list:
     """Trust keys contain the group index. Refresh in place and append new groups."""
     pending = generated.copy()
-    result = []
-    for group in existing:
-        if not _is_managed_hook_group(group):
-            result.append(group)
-            continue
-        # Match exact groups first, then updates to a script with the same matcher.
-        if group in pending:
-            pending.remove(group)
-            result.append(group)
-            continue
-        for index, candidate in enumerate(pending):
-            if (candidate.get("matcher") == group.get("matcher")
-                    and _hook_script(candidate) == _hook_script(group)):
-                result.append(pending.pop(index))
-                break
-    return result + pending
+    slots = {i: group for i, group in enumerate(existing) if _is_managed_hook_group(group)}
+    result = existing.copy()
+    # Reserve exact matches globally before pairing updates. Two guards use the same script.
+    for key in (lambda g: g, lambda g: (_hook_script(g), g.get("matcher")), _hook_script):
+        for index, group in list(slots.items()):
+            for pos, candidate in enumerate(pending):
+                if key(group) == key(candidate):
+                    result[index] = pending.pop(pos)
+                    del slots[index]
+                    break
+    return [group for i, group in enumerate(result) if i not in slots] + pending
 
 
 def _hook_script(group: dict) -> str | None:
@@ -856,6 +920,8 @@ def write_harness_state(planner: SyncPlanner, agents_arg: str, components_arg: s
     unchanged_core = all(existing.get(k) == v for k, v in core_fields.items())
     last_checked = existing.get("last_checked_at") if (unchanged_core and existing.get("last_checked_at")) else time.time()
     state = {**existing, **core_fields, "last_checked_at": last_checked}
+    if "skill_layout" in core_fields:
+        state.pop("migrated_skill_agents", None)
     planner.write_text(
         state_path,
         json.dumps(state, indent=2, ensure_ascii=False) + "\n",
@@ -938,10 +1004,11 @@ def main() -> int:
     render(planner, agents, components)
     if record_release:
         write_harness_state(planner, args.agents, args.only, paired)
-    elif "skills" in components and {"codex", "gemini"} <= agents and "skill_layout" not in prior:
+    elif "skills" in components and (migrated := agents & _pending_skill_migrations(prior)):
         # A local migration must not claim a new release or overwrite updated MCP ownership.
         path = _state_path(home)
-        state = {**_read_json_safe(path), "skill_layout": "shared"}
+        state = _read_json_safe(path)
+        state["migrated_skill_agents"] = sorted(migrated | set(prior.get("migrated_skill_agents", [])))
         planner.write_text(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n", "state:skill-layout")
     if apply or args.check:
         check = planner
@@ -963,7 +1030,7 @@ def main() -> int:
     print(f"=== agent-harness sync ({mode_label}) | home={home} ===")
     for line in planner.actions:
         print(line)
-    if apply and planner.backup and planner.backup_root.exists():
+    if apply and planner.backup_root.exists():
         print(f"\nBackup saved to: {planner.backup_root}")
     return 0
 

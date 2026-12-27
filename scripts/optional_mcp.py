@@ -478,8 +478,8 @@ def run_status(args: argparse.Namespace) -> int:
                 if agent in on:
                     missing = hook_wiring(home, agent)
                     print(f"    훅: {'연결됨' if not missing else '누락 ' + ','.join(missing)}" + (f" | 중복 {','.join(d)}" if (d := hook_duplicates(home, agent)) else ""))
-        if "codex" in on:
-            show_codex_trust(home)
+    if (home / HOOK_FILES["codex"][0]).is_file():
+        show_codex_trust(home)
     return 0
 
 

@@ -1,17 +1,122 @@
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync.py"
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.py"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import sync  # noqa: E402
+
+
+class TestSkillUpgrade(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = pathlib.Path(tmp.name).resolve()
+        self.state = self.home / ".agent-harness/state.json"
+        self.state.parent.mkdir()
+        self.legacy = {"agents": "all", "components": "all", "synced_version": "0.7.2"}
+        self.state.write_text(json.dumps(self.legacy))
+        self.src = REPO_ROOT / "skills/autonomous-dev"
+        self.codex = self.home / ".codex/skills/autonomous-dev"
+        self.gemini = self.home / ".gemini/skills/autonomous-dev"
+
+    def apply(self, *extra):
+        return subprocess.run([sys.executable, "-B", str(SYNC_SCRIPT), "--apply", "--home", str(self.home), *extra],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
+
+    def test_previous_git_tree_matches_only_complete_unedited_mirrors(self):
+        repo = self.home / "source"
+        skill = repo / "skills/autonomous-dev"
+        (skill / "references").mkdir(parents=True)
+        (skill / "SKILL.md").write_bytes(b"previous skill\n")
+        (skill / "references/example").write_bytes(b"old\n")
+        for args in (["init"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                                 "commit", "-m", "release"]):
+            subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        self.state.write_text(json.dumps({**self.legacy, "synced_version": "0.7.1", "synced_sha": sha}))
+        for dest in (self.codex, self.gemini):
+            shutil.copytree(skill, dest)
+        (skill / "SKILL.md").write_bytes(b"new\n")
+        (skill / "references/example").write_bytes(b"updated\n")
+        (self.gemini / "SKILL.md").write_bytes(b"new\n")
+        with mock.patch.object(sync, "REPO_ROOT", repo):
+            planner = sync.SyncPlanner(home=self.home, apply=True, backup=False, show_diff=False, python_bin=sys.executable)
+            sync.sync_skills(planner, {"codex", "gemini"})
+        self.assertFalse(self.codex.exists())
+        backup = planner.backup_root / self.codex.relative_to(self.home)
+        self.assertEqual((backup / "SKILL.md").read_bytes(), b"previous skill\n")
+        self.assertTrue((self.gemini / "SKILL.md").exists())
+        self.assertTrue(any("[kept]" in line and str(self.gemini) in line and "local changes" in line
+                            for line in planner.actions))
+
+    def test_rollback_recreates_mirrors_without_clearing_layout_flag(self):
+        for _ in range(2):
+            shutil.copytree(self.src, self.codex)
+            shutil.copytree(self.src, self.gemini)
+            self.apply()
+            self.assertFalse(self.codex.exists())
+            self.assertFalse(self.gemini.exists())
+            recorded = json.loads(self.state.read_text(encoding="utf-8"))
+            self.assertEqual(recorded["skill_layout"], "shared")
+            self.state.write_text(json.dumps({**recorded, **self.legacy}))
+
+    def test_partial_migration_never_retires_new_local_copy(self):
+        shutil.copytree(self.src, self.codex)
+        shutil.copytree(self.src, self.gemini)
+        self.apply("--only", "skills", "--agents", "codex")
+        self.assertFalse(self.codex.exists())
+        self.assertTrue(self.gemini.exists())
+        shutil.copytree(self.src, self.codex)
+        self.apply()
+        self.assertTrue(self.codex.exists())
+        self.assertFalse(self.gemini.exists())
+
+    def test_shared_root_alias_never_deletes_live_skill(self):
+        shutil.copytree(self.src, self.codex)
+        shared = self.home / ".agents/skills"
+        shared.parent.mkdir()
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(shared), str(self.codex.parent)],
+                           capture_output=True, check=True)
+            self.addCleanup(shared.rmdir)
+        else:
+            shared.symlink_to(self.codex.parent, target_is_directory=True)
+        result = self.apply("--agents", "codex", "--only", "skills")
+        self.assertIn("[kept]", result)
+        self.assertTrue((shared / "autonomous-dev/SKILL.md").is_file())
+        self.assertEqual((self.codex / "SKILL.md").read_bytes(), (self.src / "SKILL.md").read_bytes())
+
+    def test_normalize_relative_and_absolute_shared_path_aliases(self):
+        settings = self.home / ".gemini/config/skills.json"
+        settings.parent.mkdir(parents=True)
+        target = self.home / ".agents/skills"
+        entries = [{"path": s} for s in ("~/.agents/skills/", ".agents/skills", r"~\.agents\skills",
+                                         r".agents\skills", target.as_posix() + "/")]
+        other = {"path": "/opt/other/.agents/skills", "custom": True}
+        settings.write_text(json.dumps({"entries": [other, *entries]}))
+        self.apply("--agents", "antigravity", "--only", "skills")
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8"))["entries"], [other, {"path": str(target)}])
 
 
 class TestSync(unittest.TestCase):
+    def test_changed_matcher_reserves_other_guard_and_keeps_user_slot(self):
+        def guard(matcher):
+            return {"matcher": matcher, "hooks": [{"command": "python .agent-harness/hooks/risky_ops_guard.py"}]}
+
+        user = {"hooks": [{"command": "echo mine"}]}
+        existing = [guard("old"), user, guard("unchanged")]
+        generated = [guard("unchanged"), guard("new")]
+        self.assertEqual(sync._merge_codex_hooks(existing, generated), [guard("new"), user, guard("unchanged")])
+
     def test_retire_only_unedited_legacy_mirrors_and_back_up(self):
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td)

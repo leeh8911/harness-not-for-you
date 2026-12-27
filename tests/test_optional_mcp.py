@@ -65,6 +65,20 @@ def manual_entry():
 
 class TestCodexHookTrust(unittest.TestCase):
     @unittest.skipUnless(tomllib, "TOML reader required")
+    def test_status_checks_harness_trust_once_without_opt_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = seeded_home(td)
+            hooks = home / ".codex/hooks.json"
+            key = json.dumps(f"{hooks}:pre_tool_use:0:0")
+            with (home / ".codex/config.toml").open("a", encoding="utf-8") as fh:
+                fh.write(f'\n[hooks.state.{key}]\ntrusted_hash = "sha256:old"\n')
+            result = run(OPT, "status", "--home", td)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("codex: opt-in 꺼짐", result.stdout)
+            self.assertEqual(result.stdout.count("불일치 (modified): pre_tool_use:secret_guard.py"), 1)
+            self.assertIn("user_prompt_submit:auto_sync.py", result.stdout)
+
+    @unittest.skipUnless(tomllib, "TOML reader required")
     def test_status_distinguishes_reused_slots_from_approved_and_missing(self):
         with tempfile.TemporaryDirectory() as td:
             home = seeded_home(td)
