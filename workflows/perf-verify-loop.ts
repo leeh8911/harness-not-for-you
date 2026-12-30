@@ -2,31 +2,76 @@ const { workflow, agent, step, ask, title } = T3;
 
 /* @models-start */
 const MODELS = {
-  codexSol: {
-    instanceId: "codex",
-    model: "gpt-6.2-sol",
-    options: [{ id: "reasoningEffort", value: "medium" }],
+  "codexSol": {
+    "instanceId": "codex",
+    "model": "gpt-6.2-sol",
+    "options": [
+      {
+        "id": "reasoningEffort",
+        "value": "medium"
+      }
+    ]
   },
-  codexAstra: {
-    instanceId: "codex",
-    model: "gpt-6.3-astra",
-    options: [{ id: "reasoningEffort", value: "medium" }],
+  "codexAstra": {
+    "instanceId": "codex",
+    "model": "gpt-6.3-astra",
+    "options": [
+      {
+        "id": "reasoningEffort",
+        "value": "medium"
+      }
+    ]
   },
-  claudeOpus: {
-    instanceId: "claudeAgent",
-    model: "claude-opus-5-5",
-    options: [{ id: "effort", value: "high" }],
+  "claudeOpus": {
+    "instanceId": "claudeAgent",
+    "model": "claude-opus-5-6",
+    "options": [
+      {
+        "id": "effort",
+        "value": "high"
+      }
+    ]
   },
-  claudeSonnet: {
-    instanceId: "claudeAgent",
-    model: "claude-sonnet-5-5",
-    options: [{ id: "effort", value: "high" }],
+  "claudeSonnet": {
+    "instanceId": "claudeAgent",
+    "model": "claude-sonnet-5-6",
+    "options": [
+      {
+        "id": "effort",
+        "value": "high"
+      }
+    ]
   },
-  geminiNeon: {
-    instanceId: "antigravity",
-    model: "gemini-4-neon",
-    options: [{ id: "thought_level", value: "high" }],
+  "claudeHaiku": {
+    "instanceId": "claudeAgent",
+    "model": "claude-haiku-5-5",
+    "options": [
+      {
+        "id": "effort",
+        "value": "medium"
+      }
+    ]
   },
+  "geminiNeon": {
+    "instanceId": "antigravity",
+    "model": "gemini-4-neon",
+    "options": [
+      {
+        "id": "thought_level",
+        "value": "high"
+      }
+    ]
+  },
+  "geminiCarbon": {
+    "instanceId": "antigravity",
+    "model": "gemini-4-carbon",
+    "options": [
+      {
+        "id": "thought_level",
+        "value": "medium"
+      }
+    ]
+  }
 };
 /* @models-end */
 

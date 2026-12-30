@@ -6,3 +6,4 @@
 - GitLab 조회·트레이스 확인은 MCP 스키마 부담이 큰 경우 `glab` CLI와 `gitlab-mr-flow` 스킬을 우선 사용한다.
 - 0-예외 보안·위험 명령 규칙은 마크다운 권고에 의존하지 말고 설치된 `PreToolUse` / `Stop` 훅과 권한 경계로 강제한다.
 - 훅이 큰 `Read`를 막고 큰 `Bash` 출력을 줄여 주지만 `cat`은 사전에 막지 않는다. 장시간 작업은 기본 셸에서 실행하고 저장한 로그를 Context Mode로 분석한다.
+- Windows에서 WSL 명령을 실행할 때는 중첩 인용·UTF-8 BOM 오류를 막기 위해 복잡한 스크립트를 UTF-8 무BOM stdin 파이프나 임시 파일로 전달한다. `ctx_index`/`ctx_search`가 파일 부재나 인덱스 미인식으로 실패하면 재시도하지 말고 즉시 `ctx_execute`나 일반 검색으로 전환한다.

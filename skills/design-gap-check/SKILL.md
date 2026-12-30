@@ -34,6 +34,6 @@ Whenever a plan or diff adds or tightens an input check, threshold, `clamp`, `th
 
 ## 3. 3-Tier Resolution Before Editing Code
 
-- **Tier 1 (Blocking)**: Material choices changing behavior, output unit, target location (e.g., local vs worktree, MR comment vs code comment), or scope -> ask **at most 3–5 focused questions** with alternatives, tradeoff, and recommended default. Never treat silence as consent.
+- **Tier 1 (Blocking)**: Material choices or defects reachable under actual config/call order that change runtime behavior, safety boundaries, output unit, target location (e.g., local vs worktree, MR comment vs code comment), or scope -> ask **at most 3–5 focused questions** with alternatives, tradeoff, and recommended default. Never treat silence as consent. Do **not** block implementation on theoretical ordering nitpicks, test-script sensitivity, or style preferences (record those as non-blocking notes, and do not request mutation testing unless asked).
 - **Tier 2 (Assumed)**: Routine convention-backed inferences -> list transparently under `Assumptions`.
 - **Tier 3 (Out-of-Scope)**: Adjacent tech debt -> record under `Follow-ups` without expanding scope.

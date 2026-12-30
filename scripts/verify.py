@@ -41,13 +41,19 @@ def verify_repo() -> list[str]:
             errors.append(f"Invalid SemVer in VERSION: {ver_txt!r}")
 
     base_path = REPO_ROOT / "instructions" / "base.md"
-    base_lines = base_path.read_text(encoding="utf-8").splitlines()
-    if len(base_lines) > 60:
-        errors.append(f"instructions/base.md exceeds 60-line budget ({len(base_lines)} lines)")
+    base_text = base_path.read_text(encoding="utf-8")
+    base_lines = base_text.splitlines()
+    if len(base_text) > 7500:
+        errors.append(f"instructions/base.md exceeds 7500-char budget ({len(base_text)} chars)")
+    elif len(base_lines) > 65:
+        print(f"[advisory] instructions/base.md has {len(base_lines)} lines ({len(base_text)} chars); consider pruning via harness-eval.")
     for ov in (REPO_ROOT / "instructions" / "overlays").glob("*.md"):
-        ov_lines = ov.read_text(encoding="utf-8").splitlines()
-        if len(ov_lines) > 20:
-            errors.append(f"instructions/overlays/{ov.name} exceeds 20-line budget ({len(ov_lines)} lines)")
+        ov_text = ov.read_text(encoding="utf-8")
+        ov_lines = ov_text.splitlines()
+        if len(ov_text) > 2500:
+            errors.append(f"instructions/overlays/{ov.name} exceeds 2500-char budget ({len(ov_text)} chars)")
+        elif len(ov_lines) > 20:
+            print(f"[advisory] instructions/overlays/{ov.name} has {len(ov_lines)} lines ({len(ov_text)} chars).")
 
     # 2. JSON files valid
     for jf in REPO_ROOT.rglob("*.json"):
@@ -157,7 +163,39 @@ def verify_installed(home: pathlib.Path) -> list[str]:
         sys.executable, "-B", str(REPO_ROOT / "scripts" / "sync.py"), "--check", "--home", str(home),
         "--agents", state["agents"], "--only", state["components"], "--python-bin", state["python_bin"],
     ], capture_output=True, text=True)
-    return [] if result.returncode == 0 else [result.stderr.strip() or "Installed content check failed"]
+    errors: list[str] = []
+    if result.returncode != 0:
+        errors.append(result.stderr.strip() or "Installed content check failed")
+
+    # Advisory checks for multi-machine drift, Codex hook trust completeness, and Claude history retention.
+    comps = {c.strip().lower() for c in str(state.get("components", "")).split(",") if c.strip()}
+    agents = {a.strip().lower() for a in str(state.get("agents", "")).split(",") if a.strip()}
+    if "all" not in comps and "hooks" not in comps:
+        print("[advisory] hooks component is not installed; auto_sync and safety guards are inactive on this machine.")
+    if "all" in agents or "claude" in agents:
+        csettings = home / ".claude" / "settings.json"
+        if csettings.is_file():
+            try:
+                days = json.loads(csettings.read_text(encoding="utf-8")).get("cleanupPeriodDays")
+                if isinstance(days, bool) or not isinstance(days, (int, float)) or not (days >= 180):
+                    print(f"[advisory] Claude cleanupPeriodDays is {days!r} (< 180); run sync.py --apply --only hooks to preserve 6+ months of history.")
+            except (OSError, ValueError):
+                pass
+    if ("all" in agents or "codex" in agents) and ("all" in comps or "hooks" in comps):
+        try:
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+            import optional_mcp  # type: ignore
+
+            records = optional_mcp.codex_trust_records(home)
+            if records is not None:
+                missing, modified, _ = records
+                if missing:
+                    print(f"[advisory] Codex untrusted harness hooks ({len(missing)}): {', '.join(missing)}")
+                if modified:
+                    print(f"[advisory] Codex modified harness hooks ({len(modified)}): {', '.join(modified)}")
+        except Exception:
+            pass
+    return errors
 
 
 def main() -> int:

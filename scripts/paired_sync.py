@@ -10,8 +10,38 @@ import subprocess
 import sys
 
 
-DISTRO = "Ubuntu-22.04"
+DEFAULT_DISTRO = "Ubuntu-22.04"
+DISTRO = DEFAULT_DISTRO
+IGNORED_DISTROS = {"docker-desktop", "docker-desktop-data"}
 STATE = Path(".agent-harness") / "state.json"
+
+
+def _list_wsl_distros() -> list[str]:
+    listing = subprocess.run(["wsl.exe", "--list", "--quiet"], capture_output=True)
+    if listing.returncode:
+        return []
+    raw = listing.stdout.decode("utf-16-le" if b"\x00" in listing.stdout else "utf-8-sig", errors="replace")
+    names = []
+    for line in raw.splitlines():
+        name = line.strip().lstrip("\ufeff").replace("\x00", "").strip()
+        if name and name.lower() not in IGNORED_DISTROS:
+            names.append(name)
+    return names
+
+
+def resolve_wsl_distro(preferred: str | None = None) -> list[str]:
+    """Return candidate WSL distros in priority order (explicit -> env -> Ubuntu-22.04 -> others)."""
+    available = _list_wsl_distros()
+    if not available:
+        return []
+    ordered: list[str] = []
+    for cand in (preferred, os.environ.get("HARNESS_WSL_DISTRO"), DISTRO):
+        if cand and cand in available and cand not in ordered:
+            ordered.append(cand)
+    for name in available:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
 
 
 def output(cmd, cwd=None):
@@ -31,27 +61,31 @@ def require_clean_main(repo):
         raise RuntimeError(f"{repo}: working tree must be clean on main. Local changes were preserved.")
 
 
-def peer_command(peer_home):
+def peer_command(peer_home, preferred_distro: str | None = None):
     # Use the distribution's default account, not an account name embedded in the repository.
     script = str(Path(__file__).resolve())
     if os.name == "nt" and shutil.which("wsl.exe"):
-        listing = subprocess.run(["wsl.exe", "--list", "--quiet"], capture_output=True)
-        if listing.returncode:
+        candidates = resolve_wsl_distro(preferred_distro)
+        if not candidates:
             return None
-        names = listing.stdout.decode("utf-16-le" if b"\x00" in listing.stdout else "utf-8-sig")
-        if DISTRO not in [s.strip().lstrip("\ufeff") for s in names.splitlines()]:
-            return None
-        wsl = ["wsl.exe", "--distribution", DISTRO, "--exec"]
-        if not peer_home:
-            peer_home = output([*wsl, "printenv", "HOME"])
-            exists = subprocess.run([*wsl, "test", "-f", f"{peer_home}/.agent-harness/state.json"])
-            if exists.returncode == 1:
-                return None
-            if exists.returncode:
-                raise RuntimeError("Cannot inspect the WSL installation")
-        translated = output([*wsl, "wslpath", "-u", script])
-        return [*wsl, "python3", "-B", "-X", "utf8", translated, peer_home]
-    if os.environ.get("WSL_DISTRO_NAME") == DISTRO and shutil.which("powershell.exe"):
+        for distro in candidates:
+            wsl = ["wsl.exe", "--distribution", distro, "--exec"]
+            target_home = peer_home
+            if not target_home:
+                try:
+                    target_home = output([*wsl, "printenv", "HOME"])
+                except RuntimeError:
+                    continue
+                exists = subprocess.run([*wsl, "test", "-f", f"{target_home}/.agent-harness/state.json"])
+                if exists.returncode == 1:
+                    continue
+                if exists.returncode:
+                    raise RuntimeError(f"Cannot inspect the WSL installation ({distro})")
+            translated = output([*wsl, "wslpath", "-u", script])
+            return [*wsl, "python3", "-B", "-X", "utf8", translated, target_home]
+        return None
+    wsl_distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    if wsl_distro and wsl_distro.lower() not in IGNORED_DISTROS and shutil.which("powershell.exe"):
         win_home = peer_home or output([
             "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Environment]::GetFolderPath('UserProfile')",
@@ -69,7 +103,7 @@ def sync_peer(repo, home, peer_home, apply, show_diff=False):
     state_path = home / STATE
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     required = bool(peer_home or state.get("paired"))
-    cmd = peer_command(peer_home)
+    cmd = peer_command(peer_home, preferred_distro=state.get("peer_distro"))
     if cmd:
         sha = git(repo, "rev-parse", "HEAD")
         version = (repo / "VERSION").read_text(encoding="utf-8").strip()

@@ -22,8 +22,11 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "Hardcoded Secret Assignment",
         re.compile(
             r"""(?i)\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\b"""
-            r"""\s*[:=]\s*["']?(?!\$\{?|\$env:|\[REDACTED\]|<|YOUR_|REPLACE_|example|changeme|dummy|test|true|false|null|none)"""
-            r"""([A-Za-z0-9!@#$%^&*_\-+=.?/]{8,})["']?"""
+            r"""\s*[:=]\s*(?:"""
+            r"""["'](?!\$\{?|\$env:|\[REDACTED\]|<|YOUR_|REPLACE_|example|changeme|dummy|test|true|false|null|none)([A-Za-z0-9!@#$%^&*_\-+=.?/]{8,})["']?"""
+            r"""|"""
+            r"""(?!["']|\$\{?|\$env:|\[REDACTED\]|<|YOUR_|REPLACE_|example|changeme|dummy|test|true|false|null|none|os\.environ(?:\s*\[|\.get\s*\()|os\.getenv\s*\(|getpass\.getpass\s*\(|process\.env(?:\.[A-Za-z_][A-Za-z0-9_]*|\s*\[)|env::var\s*\(|System\.getenv\s*\(|\$_ENV\s*\[)([A-Za-z0-9!@#$%^&*_\-+=.?/]{8,})"""
+            r""")"""
         ),
     ),
 ]

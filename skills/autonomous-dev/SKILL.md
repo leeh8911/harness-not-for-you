@@ -19,9 +19,11 @@ Run a structured, multi-model, TDD-first development pipeline that separates des
 
 ## Pipeline Stages (SSOT Reference)
 
-### 사용량 제한 시 에이전트 교체
+### 사용량 제한 및 실행 경로 장애 복구
 
-- 제공자가 사용량 또는 quota 제한을 명시해 서브에이전트가 계속 작업할 수 없으면, 아래 단계의 모델·제공자 지정과 서로 다른 제공자 요구보다 작업 가능한 에이전트로의 교체를 우선한다. 이 경우 교체는 사전 승인된 것으로 보고 재승인을 요청하지 않는다. 단, 사용자가 직접 지정한 모델은 바꾸기 전에 묻는다. 일반 오류나 테스트 실패에는 이 예외를 적용하지 않는다.
+- 제공자가 사용량 또는 quota 제한(`RESOURCE_EXHAUSTED`, `429`)을 명시해 서브에이전트가 계속 작업할 수 없거나, 같은 스레드에서 한도 오류가 2회 연속 발생하면 아래 단계의 모델·제공자 지정과 서로 다른 제공자 요구보다 작업 가능한 다른 프로바이더 에이전트로의 교체를 우선한다. 이 경우 교체는 사전 승인된 것으로 보고 재승인을 요청하지 않는다. 단, 사용자가 직접 지정한 모델은 바꾸기 전에 묻는다. 일반 오류나 테스트 실패에는 이 예외를 적용하지 않는다.
+- Claude 모델은 항상 `claudeAgent` 프로바이더로 호출하며 Antigravity 등 타 프로바이더 경유로 우회하지 않는다.
+- Mode A에서 `t3_thread_send`로 후속 지시를 보내기 전에는 대상 스레드 상태와 worktree 존재를 확인하고, `t3_workspace_missing`이나 `thread_not_sendable`이 1회 발생하면 같은 스레드에 재시도하지 말고 최신 커밋·변경·검증 결과를 새 `delegate_task`로 즉시 인계한다.
 - Mode A에서는 가용 모델을 확인하고 대체할 기존 실행을 `task_cancel`로 취소한 뒤 새로운 `delegate_task`를 시작한다. 목표, 제약, 기준 커밋, 기존 변경, 완료한 검증과 남은 작업을 인계하고 실제 작업 상태를 확인해 이어간다. 실패한 호출의 부분 변경을 무조건 다시 실행하거나 덮어쓰지 않는다.
 - 역할·권한·출력 스키마·TDD 단계와 검증 기준은 유지한다. 검토는 작성자와 다른 에이전트가 수행하며 가능한 경우 다른 제공자를 선택한다. 같은 제공자만 사용 가능하면 별도 검토 에이전트로 진행하고 제공자 다양성이 줄었다고 보고한다. 이를 서로 다른 제공자의 교차 검증 완료로 표현하지 않는다.
 - 교체 원인, 기존 모델과 대체 모델, 이어갈 단계와 검증 범위를 사용자에게 알린다. 사용 가능한 대체 에이전트가 없으면 미완료 상태와 재개 조건을 보고한다.
@@ -60,19 +62,25 @@ If detailed design conflicts with an agreed goal or exclusion, identify the conf
 - 현재 유스케이스를 충분히 검증하는 최소 테스트와 근거를 제시한다. 기존 테스트를 재사용하고 시나리오마다 테스트를 만들거나 개수를 늘리지 않는다.
 
 ### Stage 1B — Mandatory Independent Design Review & Intent-Gap Gate (read-only; Claude / Gemini)
-검토자는 테스트 전략의 누락, 중복과 구현 결합을 확인하고 수정 사항을 계획에 반영한다.
+검토자는 테스트 전략의 누락, 중복과 구현 결합을 확인하고 수정 사항을 계획에 반영한다. 단, **차단(blocking) 항목은 실제 설정과 호출 순서로 도달 가능하며 런타임 동작이나 안전 경계를 바꾸는 결함으로 한정한다.** 이론적 순서, 테스트 스크립트 민감도, 스타일 지적은 비차단 메모로만 남기고 변이 시험이나 검증 도구 자체 점검은 요구하지 않는다.
 
 **Hard Rule**: Every design MUST be reviewed by at least one independent **Claude (`claudeOpus`) or Gemini (`geminiNeon`)** reviewer from a provider different from the planner (can be overridden via `designReview: "claude" | "gemini" | "both"`).
 - When planner is **Codex (`codexSol` / `codexAstra`)**:
-  - `standard + local + clear` -> **`Claude Opus 5.5`** reviews architecture, scenarios, and intent gaps.
-  - `standard + cross-module + clear` -> **`Gemini 4 Neon`** reviews cross-module impact, parameter consumer chains, and scenarios (add **`Claude Opus 5.5`** in parallel if `introducesNewRestriction` or blocking gaps exist).
+  - `standard + local + clear` -> **`Claude Opus 5.6`** reviews architecture, scenarios, and intent gaps.
+  - `standard + cross-module + clear` -> **`Gemini 4 Neon`** reviews cross-module impact, parameter consumer chains, and scenarios (add **`Claude Opus 5.6`** in parallel if `introducesNewRestriction` or blocking gaps exist).
   - `high-risk` or `ambiguous`:
-    - `local` -> **`Claude Opus 5.5`** (blind design + intent-gap review).
-    - `cross-module` -> **`Claude Opus 5.5` + `Gemini 4 Neon`** in parallel (blind design + cross-module + intent-gap review).
+    - `local` -> **`Claude Opus 5.6`** (blind design + intent-gap review).
+    - `cross-module` -> **`Claude Opus 5.6` + `Gemini 4 Neon`** in parallel (blind design + cross-module + intent-gap review).
 - When planner is overridden to **`claudeOpus`** -> **`Gemini 4 Neon`** MUST review.
-- When planner is overridden to **`geminiNeon`** -> **`Claude Opus 5.5`** MUST review.
+- When planner is overridden to **`geminiNeon`** -> **`Claude Opus 5.6`** MUST review.
 - 권장안으로 진행할 때도 독립 검수의 테스트 전략 보완 의견을 반영한다.
 - Reconcile all reviewer findings into `FinalPlan` without suppressing material issues, resolve any Tier-1 blocking questions with the user, and confirm plan approval before editing code (unless auto-approved).
+
+### Tiered Verification Cadence (In-Thread Mode A)
+대형 멀티스텝 구현에서는 매 소단계마다 전체 통합 시험이나 시뮬레이션을 반복하지 않는다.
+1. **단계별(per-step)**: 변경된 패키지만 증분 빌드하고 관련 단위 테스트(예: 해당 CTest/pytest)만 실행한다.
+2. **묶음 완료 시(per-batch)**: 논리적 작업 묶음이 끝난 시점에 이종 프로바이더 독립 교차 검증을 1회 실행한다.
+3. **통합·병합 시(per-merge)**: 전체 통합 시험이나 가상 로봇 시뮬레이션은 브랜치 병합 전후에 1회 실행한다.
 
 ### Stage 2 — Strict TDD
 

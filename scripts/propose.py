@@ -118,6 +118,24 @@ def main() -> int:
         print("Unit tests failed; aborting commit:\n" + test_res.stdout + test_res.stderr, file=sys.stderr)
         return test_res.returncode
 
+    mjs_tests = sorted(str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / "tests").glob("*.test.mjs"))
+    if mjs_tests:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            print("Node.js not found; cannot run workflow tests: " + ", ".join(mjs_tests), file=sys.stderr)
+            return 1
+        node_res = subprocess.run(
+            [node_bin, "--test", *mjs_tests],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            env=test_env,
+            check=False,
+        )
+        if node_res.returncode != 0:
+            print("Node workflow tests failed; aborting commit:\n" + node_res.stdout + node_res.stderr, file=sys.stderr)
+            return node_res.returncode
+
     # 4. Stage & commit
     run_cmd(["git", "add", "-A"])
     commit_msg = f"{args.title} (v{next_ver})" if next_ver != cur_ver else args.title

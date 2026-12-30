@@ -28,3 +28,9 @@ Prefer `glab` CLI (or targeted GitLab MCP calls) in this exact order:
 - When asked to leave review feedback on an MR, post it as a **GitLab MR discussion/comment**, not as an inline code comment in source files.
 - When updating an MR after fixes, reply to resolved review threads with the exact commit SHA and verification result.
 - Never paste secrets, tokens, or internal credentials into MR descriptions, comments, or commit messages.
+
+## 4. Quantitative Reporting for Performance & CI MRs
+
+When an MR optimizes runtime performance, build time, or GitLab CI duration:
+1. Include a top summary block with **measured before/after values** under identical conditions, **causal explanation** (why it got faster), **estimated 30-day pipeline time savings** (from `glab` history, omitting dollar estimates unless billing rates are verified), **independent risk level (`high`/`medium`/`low`)**, and **`newlyStoppedCases`** (any edge/input behavior changed).
+2. To verify suspected flaky CI jobs or tests, re-run only the targeted suspect tests (not the entire slow integration suite) and distinguish product race conditions from runner flakes before trimming anything.

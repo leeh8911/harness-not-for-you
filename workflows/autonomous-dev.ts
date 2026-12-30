@@ -2,31 +2,76 @@ const { workflow, agent, step, ask, title, tags, stop } = T3;
 
 /* @models-start */
 const MODELS = {
-  codexSol: {
-    instanceId: "codex",
-    model: "gpt-6.2-sol",
-    options: [{ id: "reasoningEffort", value: "medium" }],
+  "codexSol": {
+    "instanceId": "codex",
+    "model": "gpt-6.2-sol",
+    "options": [
+      {
+        "id": "reasoningEffort",
+        "value": "medium"
+      }
+    ]
   },
-  codexAstra: {
-    instanceId: "codex",
-    model: "gpt-6.3-astra",
-    options: [{ id: "reasoningEffort", value: "medium" }],
+  "codexAstra": {
+    "instanceId": "codex",
+    "model": "gpt-6.3-astra",
+    "options": [
+      {
+        "id": "reasoningEffort",
+        "value": "medium"
+      }
+    ]
   },
-  claudeOpus: {
-    instanceId: "claudeAgent",
-    model: "claude-opus-5-5",
-    options: [{ id: "effort", value: "high" }],
+  "claudeOpus": {
+    "instanceId": "claudeAgent",
+    "model": "claude-opus-5-6",
+    "options": [
+      {
+        "id": "effort",
+        "value": "high"
+      }
+    ]
   },
-  claudeSonnet: {
-    instanceId: "claudeAgent",
-    model: "claude-sonnet-5-5",
-    options: [{ id: "effort", value: "high" }],
+  "claudeSonnet": {
+    "instanceId": "claudeAgent",
+    "model": "claude-sonnet-5-6",
+    "options": [
+      {
+        "id": "effort",
+        "value": "high"
+      }
+    ]
   },
-  geminiNeon: {
-    instanceId: "antigravity",
-    model: "gemini-4-neon",
-    options: [{ id: "thought_level", value: "high" }],
+  "claudeHaiku": {
+    "instanceId": "claudeAgent",
+    "model": "claude-haiku-5-5",
+    "options": [
+      {
+        "id": "effort",
+        "value": "medium"
+      }
+    ]
   },
+  "geminiNeon": {
+    "instanceId": "antigravity",
+    "model": "gemini-4-neon",
+    "options": [
+      {
+        "id": "thought_level",
+        "value": "high"
+      }
+    ]
+  },
+  "geminiCarbon": {
+    "instanceId": "antigravity",
+    "model": "gemini-4-carbon",
+    "options": [
+      {
+        "id": "thought_level",
+        "value": "medium"
+      }
+    ]
+  }
 };
 /* @models-end */
 
@@ -712,13 +757,13 @@ const runDevelopmentPass = Effect.fn(
       planThread = res.thread;
     } else {
       plannerProvider = "claude";
-      designRouteLabel = "설계: Claude Opus 5.5";
+      designRouteLabel = "설계: Claude Opus 5.6";
       const res = yield* agent(route(stepKey("plan-opus"), planModel), {
         project: payload.project,
         model: MODELS.claudeOpus,
         workspace: { type: "root" },
         runtimeMode: "full-access",
-        title: "1A. 설계·Intent-Gap·TDD 계획 (Claude Opus 5.5)",
+        title: "1A. 설계·Intent-Gap·TDD 계획 (Claude Opus 5.6)",
         timeout: "45 minutes",
         returns: FinalPlan,
         brief: `당신은 시니어 소프트웨어 아키텍트입니다. 고장 모드, 안전 경계, Intent-Gap, 검증 시나리오와 Red-Green-Refactor TDD 계획을 정교하게 작성하세요.\n\n${planBriefBase}`,
@@ -729,7 +774,7 @@ const runDevelopmentPass = Effect.fn(
 
     // =========================================================================
     // STAGE 1B: 필수 독립 설계 검수(Claude / Gemini) + Intent-Gap 명확화 루프
-    // 모든 설계는 반드시 설계자와 다른 프로바이더(Claude Opus 5.5 또는 Gemini 4 Neon)의 검수를 거침
+    // 모든 설계는 반드시 설계자와 다른 프로바이더(Claude Opus 5.6 또는 Gemini 4 Neon)의 검수를 거침
     // =========================================================================
     const deferredUncertainties: Array<string> = [];
     let gapAuditSummary = "";
@@ -740,7 +785,7 @@ const runDevelopmentPass = Effect.fn(
       label: string;
     }> => {
       const requested = payload.designReview ?? "auto";
-      const claudeRev = { key: "claude", model: MODELS.claudeOpus, label: "Claude Opus 5.5" };
+      const claudeRev = { key: "claude", model: MODELS.claudeOpus, label: "Claude Opus 5.6" };
       const geminiRev = { key: "gemini", model: MODELS.geminiNeon, label: "Gemini 4 Neon" };
 
       if (requested === "claude" && plannerProvider !== "claude") return [claudeRev];
@@ -1247,7 +1292,7 @@ const runDevelopmentPass = Effect.fn(
     const verifiers = [
       { key: "astra", label: routine.label, model: routine.model },
       { key: "neon", label: "Gemini 4 Neon", model: MODELS.geminiNeon },
-      { key: "opus", label: "Claude Opus 5.5", model: MODELS.claudeOpus },
+      { key: "opus", label: "Claude Opus 5.6", model: MODELS.claudeOpus },
     ];
     const result = (status: "verified" | "accepted-with-findings") => ({
       status, riskLevel, scope, specClarity, routingSummary, roundsUsed: verificationRounds,
