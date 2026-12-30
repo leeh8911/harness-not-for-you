@@ -158,7 +158,23 @@ def emit_block(agent: str, event: str, reason: str, *, ask_user: bool = False) -
         print(json.dumps({"decision": decision, "reason": reason}, ensure_ascii=False))
         return 0
 
-    # Claude Code & Codex: exit code 2 blocks tool/stop and surfaces reason to the model
+    if agent == "claude" and ask_user and event == "PreToolUse":
+        # Claude Code native PreToolUse ask protocol prompts the user and permits execution once approved.
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "ask",
+                        "permissionDecisionReason": reason,
+                    }
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    # Claude Code (hard deny / Stop) & Codex: exit code 2 blocks tool/stop and surfaces reason to the model
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
     print(reason, file=sys.stderr)
     return 2

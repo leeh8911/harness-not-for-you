@@ -2,31 +2,76 @@ const { workflow, agent, ask, title, tags, stop } = T3;
 
 /* @models-start */
 const MODELS = {
-  codexSol: {
-    instanceId: "codex",
-    model: "gpt-6.2-sol",
-    options: [{ id: "reasoningEffort", value: "medium" }],
+  "codexSol": {
+    "instanceId": "codex",
+    "model": "gpt-6.2-sol",
+    "options": [
+      {
+        "id": "reasoningEffort",
+        "value": "medium"
+      }
+    ]
   },
-  codexAstra: {
-    instanceId: "codex",
-    model: "gpt-6.3-astra",
-    options: [{ id: "reasoningEffort", value: "medium" }],
+  "codexAstra": {
+    "instanceId": "codex",
+    "model": "gpt-6.3-astra",
+    "options": [
+      {
+        "id": "reasoningEffort",
+        "value": "medium"
+      }
+    ]
   },
-  claudeOpus: {
-    instanceId: "claudeAgent",
-    model: "claude-opus-5-5",
-    options: [{ id: "effort", value: "high" }],
+  "claudeOpus": {
+    "instanceId": "claudeAgent",
+    "model": "claude-opus-5-6",
+    "options": [
+      {
+        "id": "effort",
+        "value": "high"
+      }
+    ]
   },
-  claudeSonnet: {
-    instanceId: "claudeAgent",
-    model: "claude-sonnet-5-5",
-    options: [{ id: "effort", value: "high" }],
+  "claudeSonnet": {
+    "instanceId": "claudeAgent",
+    "model": "claude-sonnet-5-6",
+    "options": [
+      {
+        "id": "effort",
+        "value": "high"
+      }
+    ]
   },
-  geminiNeon: {
-    instanceId: "antigravity",
-    model: "gemini-4-neon",
-    options: [{ id: "thought_level", value: "high" }],
+  "claudeHaiku": {
+    "instanceId": "claudeAgent",
+    "model": "claude-haiku-5-5",
+    "options": [
+      {
+        "id": "effort",
+        "value": "medium"
+      }
+    ]
   },
+  "geminiNeon": {
+    "instanceId": "antigravity",
+    "model": "gemini-4-neon",
+    "options": [
+      {
+        "id": "thought_level",
+        "value": "high"
+      }
+    ]
+  },
+  "geminiCarbon": {
+    "instanceId": "antigravity",
+    "model": "gemini-4-carbon",
+    "options": [
+      {
+        "id": "thought_level",
+        "value": "medium"
+      }
+    ]
+  }
 };
 /* @models-end */
 
@@ -463,7 +508,7 @@ workflow(
       affectedFiles: d.affectedFiles, fix: d.proposedMinimalFix, plan: d.liveVerificationPlan });
     const fix = yield* agent(route("apply-fix", implementer), {
       project: payload.project, model: implementer, workspace: { type: "root" }, runtimeMode: "full-access",
-      title: `2. 최소 수정 및 실경로 검증 · ${complex ? fixAstra.label : "Claude Sonnet 5.5"}`,
+      title: `2. 최소 수정 및 실경로 검증 · ${complex ? fixAstra.label : "Claude Sonnet 5.6"}`,
       ...(complex && astra.effort === "persistent" ? {} : { timeout: "45 minutes" }),
       returns: FixExecution,
       brief: (complex && !analyzeWithAstra ? effortBrief(payload) : "") + symptom +
@@ -474,7 +519,7 @@ workflow(
     });
     const check = yield* agent(route("verify-fix", verifier), {
       ...readOnly, model: verifier,
-      title: `3. 독립 교차 검증 · ${complex ? "Claude Opus 5.5" : astra.label}`,
+      title: `3. 독립 교차 검증 · ${complex ? "Claude Opus 5.6" : astra.label}`,
       timeout: "25 minutes", returns: IndependentCheck,
       // Blind brief: the implementer's success report and the planned fix are withheld.
       brief: (!complex ? effortBrief(payload) : "") + symptom +

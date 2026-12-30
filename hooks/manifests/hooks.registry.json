@@ -17,7 +17,7 @@
       "fail_closed": true,
       "timeout_sec": 10,
       "matchers": {
-        "claude": "Bash|Write|Edit|MultiEdit|mcp__.*",
+        "claude": "Bash|PowerShell|Write|Edit|MultiEdit|mcp__.*",
         "codex": "Bash|exec|apply_patch|mcp__.*",
         "gemini": "write_file|replace|run_shell_command",
         "antigravity": "run_command|write_file|edit_file|mcp_.*"
@@ -30,7 +30,7 @@
       "fail_closed": true,
       "timeout_sec": 10,
       "matchers": {
-        "claude": "Bash",
+        "claude": "Bash|PowerShell",
         "codex": "Bash|exec|exec_command",
         "gemini": "run_shell_command",
         "antigravity": "run_command"

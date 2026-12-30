@@ -389,6 +389,16 @@ def _hook_script(group: dict) -> str | None:
     return None
 
 
+MIN_CLAUDE_RETENTION_DAYS = 180
+
+
+def _ensure_claude_retention(data: dict[str, Any]) -> None:
+    """Keep Claude Code history for at least 180 days without lowering a longer user setting."""
+    cur = data.get("cleanupPeriodDays")
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)) or not (cur >= MIN_CLAUDE_RETENTION_DAYS):
+        data["cleanupPeriodDays"] = MIN_CLAUDE_RETENTION_DAYS
+
+
 def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
     hooks_src = REPO_ROOT / "hooks" / "core"
     hooks_dst = planner.home / ".agent-harness" / "hooks"
@@ -464,6 +474,8 @@ def sync_hooks(planner: SyncPlanner, agents: set[str]) -> None:
                 hooks_obj[ev_name] = [g for g in existing_list if not _is_managed_hook_group(g)] + generated
 
         data["hooks"] = hooks_obj
+        if agent_name == "claude":
+            _ensure_claude_retention(data)
         planner.write_text(
             tpath,
             json.dumps(data, indent=2, ensure_ascii=False) + "\n",

@@ -684,10 +684,10 @@ class TestCtxGuardParity(unittest.TestCase):
     def test_registry_applies_the_ctx_guards_to_exactly_the_runners_and_keeps_existing_matchers(self):
         import re
         registry = {h["id"]: h for h in json.loads((REPO_ROOT / "hooks" / "manifests" / "hooks.registry.json").read_text(encoding="utf-8"))["hooks"]}
-        existing = {"agent-harness-secret-guard": {"claude": "Bash|Write|Edit|MultiEdit|mcp__.*", "codex": "Bash|exec|apply_patch|mcp__.*",
+        existing = {"agent-harness-secret-guard": {"claude": "Bash|PowerShell|Write|Edit|MultiEdit|mcp__.*", "codex": "Bash|exec|apply_patch|mcp__.*",
                                                     "gemini": "write_file|replace|run_shell_command", "antigravity": "run_command|write_file|edit_file|mcp_.*"},
-                    "agent-harness-risky-ops-guard": {"claude": "Bash", "codex": "Bash|exec|exec_command", "gemini": "run_shell_command", "antigravity": "run_command"}}
-        for hid, matchers in existing.items():  # unchanged, so the Codex trust of the already trusted guards stays valid
+                    "agent-harness-risky-ops-guard": {"claude": "Bash|PowerShell", "codex": "Bash|exec|exec_command", "gemini": "run_shell_command", "antigravity": "run_command"}}
+        for hid, matchers in existing.items():  # Codex matchers stay unchanged so already trusted Codex guards stay valid; Claude includes PowerShell
             self.assertEqual(registry[hid]["matchers"], matchers)
         match = lambda pattern, name: bool(re.search(f"^(?:{pattern})$", name))  # noqa: E731
         for agent, prefix in CTX_NAMES.items():
@@ -748,7 +748,7 @@ class TestPinAndRendering(unittest.TestCase):
                 self.assertEqual(len(ctx_risky), 1, agent)
                 self.assertEqual(sum("secret_guard.py" in g["hooks"][0]["command"] and g.get("matcher") == "mcp_context-mode_ctx_.*" for g in groups), 1 if agent == "gemini" else 0)
                 plain = [g for g in groups if "risky_ops_guard.py" in g["hooks"][0]["command"] and g is not ctx_risky[0]]
-                self.assertEqual([g["matcher"] for g in plain], [{"claude": "Bash", "codex": "Bash|exec|exec_command", "gemini": "run_shell_command"}[agent]], agent)
+                self.assertEqual([g["matcher"] for g in plain], [{"claude": "Bash|PowerShell", "codex": "Bash|exec|exec_command", "gemini": "run_shell_command"}[agent]], agent)
                 if agent == "claude":
                     self.assertEqual(ctx_risky[0]["hooks"][0].get("onFailure"), "block")
             claude = json.loads(files["claude"][0].read_text(encoding="utf-8"))

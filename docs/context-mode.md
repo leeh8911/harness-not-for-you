@@ -69,10 +69,10 @@ python3 scripts/optional_mcp.py stats                           # 이 세션의 
 
 - `agent-harness-risky-ops-guard-ctx`: 세 에이전트의 `ctx_execute`, `ctx_batch`에 `risky_ops_guard.py`를 적용합니다. `code`, `commands`(문자열 또는 `{command}`)를 셸 명령과 같은 규칙으로 보고, 여러 줄 스크립트는 줄 단위로도 봅니다(`Bash` 가드의 `^` 앵커는 첫 줄만 보기 때문입니다).
 - `agent-harness-secret-guard-ctx`: Gemini의 `ctx_*`에 `secret_guard.py`를 적용합니다. Claude와 Codex는 기존 `mcp__.*` matcher가 이미 덮고 있습니다. 세 에이전트 모두 **모든 인자**(`intent`, `queries`, `file`, `summary` 등)를 기존처럼 검사하고, 거기에 `code`와 `commands`를 원문 그대로 더해 검사합니다(JSON으로 직렬화하면 따옴표 이스케이프 때문에 `api_key = '...'` 패턴을 놓칩니다). 위험 명령(`risky_ops`)만 실행 범위인 `code`와 `commands`로 한정합니다. 세 CLI 모두 코드가 아닌 인자에만 모의 비밀이 있는 경우가 차단됨을 회귀 테스트로 확인합니다.
-- 기존 가드 훅의 matcher는 바꾸지 않았습니다. Codex는 훅 정의가 바뀌면 신뢰를 다시 받아야 하므로, 이미 승인된 기존 가드가 승인 해제되어 멈추는 일이 없게 하려는 것입니다. 대신 새 가드는 새 훅 그룹입니다.
+- Codex 기존 가드 훅의 matcher는 바꾸지 않았습니다. Codex는 훅 정의가 바뀌면 신뢰를 다시 받아야 하므로, 이미 승인된 기존 가드가 승인 해제되어 멈추는 일이 없게 하려는 것입니다. 대신 새 가드는 새 훅 그룹입니다. Claude 기존 가드 훅에는 Windows `PowerShell` 도구가 포함됩니다.
 - 가드는 `opt_in`이 아니며 항상 fail-closed입니다. `ctx_*` 도구가 없는 환경에서는 matcher가 맞지 않아 실행되지 않습니다.
 - 검증: 위험 명령과 모의 비밀 입력(실제 비밀 아님)은 `Bash`와 같이 막히고, 평범한 `echo`, `git status`, `grep`, 환경변수 참조는 `Bash`와 같이 통과합니다. Gemini에서 위험 명령은 기존 가드와 같은 `ask`로 판정되며, 비대화형 실행에서는 승인을 기다리며 멈춥니다.
-- 알려진 기존 한계: `risky_ops_guard`는 `git clean -fdx`처럼 `fd` 뒤에 다른 옵션이 붙으면 잡지 못하고, Claude `PowerShell` 도구는 가드 범위 밖입니다. 이번에 바꾸지 않았습니다.
+- 참고: `risky_ops_guard`는 이제 `git clean -fdx`처럼 `fd` 뒤에 다른 플래그가 붙은 변형과 여러 줄 스크립트의 각 줄을 함께 검사하며, Claude `PowerShell` 도구도 가드 범위에 포함됩니다.
 
 **Codex 훅 승인 확인.** MCP 도구가 정상 작동해도 Codex가 기록용 훅을 실행하지 않으면 세션 기록은 생기지 않습니다. 동기화 후 각 환경의 Codex에서 브리지 3개와 `ctx` 위험 명령 가드 1개의 명령과 승인 상태를 확인합니다. 하네스는 사용자를 대신해 승인하지 않습니다.
 

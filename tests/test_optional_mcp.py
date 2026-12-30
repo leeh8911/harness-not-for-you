@@ -21,16 +21,41 @@ except ImportError:
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+sys.path.insert(0, str(REPO_ROOT / "hooks" / "core"))
+import context_mode_hook as bridge  # noqa: E402
 import optional_mcp  # noqa: E402
 import sync  # noqa: E402
 
 SYNC = REPO_ROOT / "scripts" / "sync.py"
 OPT = REPO_ROOT / "scripts" / "optional_mcp.py"
 NAME = "context-mode"
+_STUB_CACHE: tempfile.TemporaryDirectory | None = None
+
+
+def _stub_npm_cache() -> str:
+    global _STUB_CACHE
+    if _STUB_CACHE is None:
+        _STUB_CACHE = tempfile.TemporaryDirectory(prefix="opt-mcp-stub-cache-")
+        pkg = pathlib.Path(_STUB_CACHE.name) / "_npx" / "stub" / "node_modules" / NAME
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text(json.dumps({"name": NAME, "version": bridge.PINNED}), encoding="utf-8")
+        (pkg / "hook.mjs").write_text(
+            "process.stdout.write(JSON.stringify({decision: 'deny', reason: 'use ctx_execute'}) + '\\n');\n",
+            encoding="utf-8",
+        )
+    return _STUB_CACHE.name
 
 
 def run(script, *args):
-    return subprocess.run([sys.executable, "-B", str(script), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    env = None
+    if script == OPT and "verify" in args and "--no-handshake" in args and os.environ.get("HARNESS_LIVE_CONTEXT_MODE") != "1":
+        env = dict(os.environ)
+        env["npm_config_cache"] = _stub_npm_cache()
+        env.pop("NPM_CONFIG_CACHE", None)
+    return subprocess.run(
+        [sys.executable, "-B", str(script), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False,
+    )
 
 
 def seeded_home(td):

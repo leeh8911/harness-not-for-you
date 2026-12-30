@@ -57,7 +57,7 @@ python3 scripts/sync.py --apply --backup
   1. **Instructions**: `base.md + overlays/<agent>.md`를 조합해 각 전역 지침 파일의 `<!-- BEGIN/END AGENT-HARNESS MANAGED -->` 블록에 렌더링합니다.
   2. **Skills**: Codex와 Gemini CLI는 `~/.agents/skills/`를 공유하고 Claude는 자체 경로에도 복사합니다. Antigravity는 `~/.gemini/config/skills.json`에 공유 폴더의 절대 경로를 한 번만 등록합니다. 이전 설치에서 Codex와 Gemini에 복사한 스킬은 현재 원본이나 마지막 동기화 커밋의 원본과 모든 파일 및 폴더가 일치할 때만 백업 후 제거합니다. 수정한 사본과 링크는 보존하고 `[kept]` 옆에 이유를 표시합니다.
      일부 에이전트만 선택하면 해당 에이전트의 정리 완료 여부를 따로 기록합니다. 이후 개별 스킬을 직접 복사하면 그 사본은 보존합니다. 전체 동기화 전에 이전 릴리스의 스킬 목록이 모두 다시 나타나면 0.7.2가 사본을 다시 만든 경우로 보고 각 사본을 재검사합니다. 목록 전체를 직접 복사한 경우도 같은 기준을 적용합니다.
-  3. **Hooks**: `hooks/core/` 스크립트를 `~/.agent-harness/hooks/`로 복사하고, `hooks/manifests/hooks.registry.json`을 각 에이전트 규격(Claude `settings.json`, Codex `hooks.json`, Gemini `settings.json`, Antigravity `hooks.json`)으로 비파괴 병합합니다.
+  3. **Hooks**: `hooks/core/` 스크립트를 `~/.agent-harness/hooks/`로 복사하고, `hooks/manifests/hooks.registry.json`을 각 에이전트 규격(Claude `settings.json`, Codex `hooks.json`, Gemini `settings.json`, Antigravity `hooks.json`)으로 비파괴 병합합니다. Claude `settings.json`에는 `cleanupPeriodDays`(최소 180일, 기존 더 큰 값 보존)도 함께 비파괴 병합합니다.
   4. **MCP**: `mcp/registry.json`에서 각 타깃에 해당하는 서버만 해당 파일(JSON/TOML)에 비파괴 병합합니다.
   5. **T3 Workflows**: `workflows/models.json`의 모델 정의를 주입한 단일 파일 `.ts` 워크플로우를 `~/.t3/workflows/`로 배포합니다.
 
@@ -68,6 +68,7 @@ python3 scripts/sync.py --apply --backup
 ```bash
 python3 scripts/verify.py --installed
 python3 -m unittest discover -s tests -v
+node --test tests/*.test.mjs
 ```
 
 검증 완료 후 다음 **수동 후속 조치**를 사용자에게 안내합니다:
@@ -91,7 +92,7 @@ python3 -m unittest discover -s tests -v
 
 ### 한 번에 업데이트하기
 
-Windows와 로컬 WSL Ubuntu-22.04의 기본 사용자에 하네스가 이미 설치돼 있다면 **둘 중 한 곳에서 한 번만** 실행합니다. 평소에는 세션 훅이 버전 상승을 감지해 실행합니다. 바로 업데이트하거나 같은 버전의 파일을 복구하려면 다음 명령을 사용합니다.
+Windows와 로컬 WSL 배포판(기본 `Ubuntu-22.04` 우선, `state.json`의 `peer_distro` 또는 `HARNESS_WSL_DISTRO` 및 설치된 다른 WSL 배포판 자동 탐색 지원)에 하네스가 이미 설치돼 있다면 **둘 중 한 곳에서 한 번만** 실행합니다. 평소에는 세션 훅이 버전 상승을 감지해 실행합니다. 바로 업데이트하거나 같은 버전의 파일을 복구하려면 다음 명령을 사용합니다.
 
 Windows PowerShell에서는 기존 설치 때 등록한 Python을 사용합니다.
 
@@ -106,7 +107,7 @@ WSL에서는 다음과 같이 실행합니다.
 python3 -B ~/.agent-harness/hooks/auto_sync.py --force
 ```
 
-- 두 환경에 최초 설치가 끝나 있어야 합니다. 각자의 `~/.agent-harness/state.json`에 등록된 원본 저장소, 홈과 Python을 사용합니다. WSL 기본 사용자는 `wsl.exe -d Ubuntu-22.04 -- id -un`으로 확인합니다. WSL에서 Windows 실행 파일을 호출할 수 있어야 합니다. 다른 배포판과 원격 장비에는 적용하지 않습니다.
+- 두 환경에 최초 설치가 끝나 있어야 합니다. 각자의 `~/.agent-harness/state.json`에 등록된 원본 저장소, 홈과 Python을 사용합니다. WSL 기본 사용자는 `wsl.exe -d <배포판> -- id -un`으로 확인합니다(`peer_distro`, `HARNESS_WSL_DISTRO`, `Ubuntu-22.04` 우선, 설치된 WSL 배포판 자동 탐색 순). WSL에서 Windows 실행 파일을 호출할 수 있어야 합니다. 짝지어진 로컬 WSL 배포판에만 적용하며 원격 장비에는 적용하지 않습니다.
 - 두 저장소 모두 로컬 변경이 없는 `main`이어야 합니다. 시작한 쪽이 `origin/main`의 커밋을 정하고 상대편은 그 커밋까지 fast-forward합니다. 상대편에서 `--local-only`로 재귀 호출을 막습니다. 기존 사용자 설정과 관리 블록 밖의 메모를 보존하고 바뀌는 파일은 각 홈의 `~/.agent-harness-backups/`에 백업합니다.
 - 양쪽의 `[verified]` 두 줄에 같은 버전과 커밋이 있어야 합니다. 각 환경에서 지침, 스킬, 훅, MCP 설정과 렌더링한 T3 워크플로우를 다시 비교합니다. Python 경로처럼 환경마다 다른 값은 각 환경의 기대값과 비교합니다. 세션에 이미 읽힌 설정은 새 세션에서 확인합니다.
 - 상대편부터 적용하므로 한쪽만 성공할 수 있습니다. 명령이 실패하면 종료 코드는 0이 아닙니다. 완료된 쪽과 오류를 확인하고, 작업 중인 브랜치나 로컬 편집은 보존한 채 문제를 해결한 뒤 어느 쪽에서든 위 명령을 다시 실행합니다. 세션 훅은 문제를 알리고 작업을 계속합니다. 이전 버전의 훅으로 처음 전환할 때는 기존 훅이 오류나 검증 결과를 숨길 수 있습니다. 그때는 최신 `main`에서 `python3 -B scripts/bootstrap.py --apply --backup`을 한 번 실행하면 됩니다.

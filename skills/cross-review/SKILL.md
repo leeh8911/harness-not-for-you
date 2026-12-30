@@ -13,9 +13,14 @@ Prevent single-model confirmation bias by collecting independent assessments fro
 ## Execution Modes
 
 - **Mode A — In-Thread (Default)**: Call `orchestrator_capabilities` once, then launch 2–3 read-only delegates in parallel via `delegate_task` using different providers (e.g., Claude Opus + Codex Astra + Gemini Neon). Do not share one reviewer's conclusions with another during the blind pass.
+- **Mode A-Adversarial (De-Owned Comparison / Finder vs Defender)**: When comparing two architectures/harnesses or auditing existing code where status-quo bias can distort peer review, remove ownership labels ("A vs B" instead of "ours vs theirs") and assign inverted roles across distinct providers: (1) Attacker of A / Advocate of B, (2) Attacker of B / Advocate of A (forbidding circular "conflicts with A's rule" arguments), and (3) Neutral blank-slate judge. For codebase audits, run Finder (candidate discovery) followed by a different-provider Defender (proving why the code is needed via config, entry points, build scripts, and dynamic loading).
 - **Mode B — Durable T3 Workflow**: When the user asks to run in the background or via T3 Workflows:
   - Windows: `& "$env:USERPROFILE\.t3\bin\t3.cmd" workflow start cross-review --key "<unique-key>" --input '<json>'`
   - WSL/Linux: `$(ls -1 ~/.t3/wsl-runtime/*/t3 | head -n 1) workflow start cross-review --key "<unique-key>" --input '<json>'`
+
+## Blocker Scope Discipline
+
+Only classify an issue as **blocking** when it is reachable under actual configuration/call order AND changes observable runtime behavior, data integrity, or safety boundaries. Theoretical ordering nitpicks, test-script sensitivity, and style preferences are **record-only (non-blocking)**. Do not request mutation testing or meta-audits of verification tooling unless explicitly asked.
 
 ## Blind Prompt Rules
 
