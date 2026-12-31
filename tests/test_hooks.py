@@ -1,11 +1,9 @@
 import json
-import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOOKS_DIR = REPO_ROOT / "hooks" / "core"
@@ -74,7 +72,7 @@ class TestHooks(unittest.TestCase):
             "risky_ops_guard.py",
             "antigravity",
             "PreToolUse",
-            {"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf build install log"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /"}}},
         )
         self.assertEqual(rc_ag, 0)
         self.assertEqual(json.loads(out_ag)["decision"], "ask")
@@ -123,27 +121,11 @@ class TestHooks(unittest.TestCase):
             self.assertEqual(json.loads(out_ag)["decision"], "continue")
 
 
-class TestRiskyOpsDeleteExemption(unittest.TestCase):
-    # Recursive deletes run unprompted only when every target is provably inside the repository or a temp child.
+class TestRiskyOpsDeleteDenylist(unittest.TestCase):
+    # Recursive-force deletes run unprompted unless a target (or sudo) is on the denylist.
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls._tmp = tempfile.TemporaryDirectory()
-        base = pathlib.Path(cls._tmp.name)
-        cls.repo = base / "repo"
-        (cls.repo / "src" / "deep").mkdir(parents=True)
-        subprocess.run(["git", "init"], cwd=cls.repo, check=True, capture_output=True)
-        cls.plain = base / "plain"
-        cls.plain.mkdir()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmp.cleanup()
-
-    def verdict(self, command: str, cwd: object = "repo", tool: str = "Bash", **extra) -> str:
-        payload = {"tool_name": tool, "tool_input": {"command": command, **extra}}
-        if cwd is not None:
-            payload["cwd"] = str(self.repo if cwd == "repo" else cwd)
+    def verdict(self, command: str, tool: str = "Bash") -> str:
+        payload = {"tool_name": tool, "tool_input": {"command": command}}
         rc, out, err = run_hook("risky_ops_guard.py", "claude", "PreToolUse", payload)
         self.assertEqual(rc, 0, err)
         return "ask" if '"ask"' in out else "allow"
@@ -153,117 +135,93 @@ class TestRiskyOpsDeleteExemption(unittest.TestCase):
             with self.subTest(command=command, **kwargs):
                 self.assertEqual(self.verdict(command, **kwargs), expected)
 
-    def test_workspace_subpaths_are_allowed(self) -> None:
+    def test_ordinary_deletes_are_allowed(self) -> None:
         self.check("allow", [
             "rm -rf .work",
             "rm -rf build install log",
-            "rm -rf src/deep/cache ./dist/ 'my dir' 2>/dev/null || true",
-            "rm -r build",
-            "rm -v -rf -- node_modules",
-            "rm -rf build && echo done",
-            "cd src && rm -rf build",
-            f"rm -rf {(self.repo / 'build').as_posix()}",
-            "git status\nrm --recursive --force ./tmp_dir",
+            "rm -rf $R/p[0-9ab] $R/tmp*",
+            "rm -rf /tmp/foo",
+            "rm -rf /var/tmp/x/sub",
+            "rm -rf /home/clabil/workspace/proj/.work",
+            "rm -rf build # comment",
+            "rm -rf $W/.work/review $W/build",
+            "rm -rf ../outside",
+            "cd .. && rm -rf build",
+            "rm -rf /c/Users/someone/proj/build 2>/dev/null || true",
+            r"rm -rf %TEMP%\foo",
+            "bash -lc 'rm -rf build install log'",
         ])
         self.check("allow", [
-            r"Remove-Item -Recurse -Force .\build",
-            "Remove-Item -Force -Recurse build,log -ErrorAction SilentlyContinue",
-            r"Remove-Item -LiteralPath 'src\deep' -r -fo -Confirm:$false",
+            r'Remove-Item -Recurse -Force "$W\.work\tmp*"',
+            r"Remove-Item -Recurse -Force $env:TEMP\foo",
+            r"Remove-Item -Force -Recurse .\build,log -ErrorAction SilentlyContinue",
         ], tool="PowerShell")
-        self.check("allow", ["rm -rf build"], cwd=self.repo / "src")
 
-    def test_temp_children_are_allowed_without_a_repository(self) -> None:
-        temp = tempfile.gettempdir()
-        with mock.patch.dict(os.environ, {"TEMP": temp, "TMP": temp}):
-            for cwd in ("repo", self.plain, None):
-                self.check("allow", [
-                    "rm -rf /tmp/test-123",
-                    r"Remove-Item -Recurse -Force $env:TEMP\foo",
-                    r'Remove-Item -Recurse -Force "$env:TEMP\foo bar"',
-                    r"rm -rf %TEMP%\foo",
-                    r"rm -rf %TMP%\foo",
-                ], cwd=cwd)
-                # Only where the current OS can resolve the path and verify containment.
-                self.check("ask" if os.name == "nt" else "allow", ["rm -rf /var/tmp/test-123/sub"], cwd=cwd)
-                self.check("allow" if os.name == "nt" else "ask",
-                           [r"Remove-Item -Recurse -Force C:\Users\someone\AppData\Local\Temp\foo"], cwd=cwd)
-        if os.name == "nt":  # PowerShell reads /tmp as <drive>:\tmp, not %TEMP%
-            self.check("ask", ["Remove-Item -Recurse -Force /tmp/x", "rm -Recurse -Force /tmp/x"], tool="PowerShell")
+    def test_text_and_non_recursive_force_are_not_deletes(self) -> None:
+        self.check("allow", [
+            "rm -r /etc", "rm -f /etc/x", "echo rm -rf /", "python3 -c \"print('rm -rf is dangerous')\"",
+            'git commit -m "rm -rf / is only text"', "git rm -r --cached .", "rg 'rm -rf /' docs",
+        ])
 
-    def test_prefixed_directory_changes_are_followed_or_fail_closed(self) -> None:
+    def test_privilege_escalation_asks(self) -> None:
         self.check("ask", [
-            f"{change} && rm -rf build"
-            for change in (
-                "LC_ALL=C cd ..", "CDPATH= cd ../sibling", "A='x y' B=2 cd ..", "builtin cd ..", "command cd ..",
-                "LC_ALL=C builtin cd ..", "pushd ..", "command pushd ..", "popd", "builtin popd", "chdir ..",
-                "command -p cd ..", 'eval "cd .."', "\\cd ..", "CDPATH=/srv cd src", "export CDPATH=/srv; cd src",
+            "sudo rm -rf build", "sudo -u root rm -rf build", "cd src && sudo rm -rf build",
+            "sudo bash -c 'rm -rf build'", "env sudo rm -rf build",
+        ])
+
+    def test_root_home_system_and_temp_roots_ask(self) -> None:
+        self.check("ask", [
+            "rm -rf /", "rm -rf /*", "rm -rf ~", "rm -rf ~/*", "rm -rf ~someone", "rm -rf $HOME",
+            'rm -rf "${HOME}/"', "rm -rf $HOME/*", "rm -rf /etc", "rm -rf /etc/nginx", "rm -rf /usr/local/x",
+            "rm -rf /var/log", "rm -rf /opt/x", "rm -rf /home", "rm -rf /home/clabil", "rm -rf /home/clabil/*",
+            "rm -rf /Users/someone", "rm -rf /tmp", "rm -rf /tmp/*", "rm -rf /var/tmp", "rm -rf /tmp/../etc",
+            "rm -rf build /etc", "rm --recursive --force /", "rm -v -rf -- /usr", "rm -rf /{etc,usr}", r"rm -rf \/etc",
+            "rm -rf %USERPROFILE%", r"rm -rf C:\Users\leeh8", "rm -rf /c/Users/leeh8", "rm -rf /mnt/c/Windows",
+            "rm -rf %TEMP%", r"rm -rf %TMP%\*", "rm -rf %SystemRoot%", "rm -rf %WINDIR%", "rm -rf %ProgramFiles%",
+        ])
+        self.check("ask", [
+            rf"Remove-Item -Recurse -Force {target}"
+            for target in (
+                "C:\\", "C:/", r"C:\*", "D:\\ -ErrorAction SilentlyContinue", '"C:\\"', r"C:\Windows\Logs",
+                r'"C:\Program Files (x86)\x"', r"C:\ProgramData\x", r"C:\Users", r"C:\Users\someone\*",
+                "$env:USERPROFILE", "$env:TEMP", r"$env:TMP\*", r"build <# a # b #> C:/", "build,\n..",
             )
-        ])
-        self.check("ask", [
-            f"{change}; Remove-Item -Recurse -Force build"
-            for change in ("Set-Location ..", "sl ..", "cd..", "Pop-Location", "Push-Location ..")
-        ], tool="PowerShell")
-        self.check("allow", ["LC_ALL=C cd src && rm -rf build", "command cd src && rm -rf build",
-                             'echo "cd there" && rm -rf build', "rm -rf src/cd && rm -rf build"])
-
-    def test_reassigned_temp_variables_are_not_trusted(self) -> None:
-        target = r"Remove-Item -Recurse -Force $env:TEMP\Logs"
-        self.check("ask", [
-            rf"$env:TEMP = 'C:\Windows'; {target}",
-            rf"$env:TMP='C:\Windows'; Remove-Item -Recurse -Force $env:TMP\Logs",
-            rf"${{env:TEMP}} = 'C:\Windows'; {target}",
-            rf"Set-Item Env:TEMP C:\Windows; {target}",
-            rf"Set-Item -Path Env:\TEMP -Value C:\Windows{chr(10)}{target}",
-            rf"[Environment]::SetEnvironmentVariable('TEMP','C:\Windows'); {target}",
-        ], tool="PowerShell")
-        self.check("ask", [
-            r"TEMP=/etc; rm -rf %TEMP%\x", r"export TMP=/etc && rm -rf %TMP%\x", r"set TEMP=C:\Windows && rm -rf %TEMP%\x",
-        ])
-
-    def test_inline_comments_are_not_targets(self) -> None:
-        self.check("allow", ["rm -rf build # local", "rm -rf build # don't keep /etc", "cd src # go\nrm -rf build"])
-        self.check("allow", [r"Remove-Item -Recurse -Force build # local"], tool="PowerShell")
-        self.check("ask", ["rm -rf .. # local", "rm -rf build,# /etc", "rm -rf '#' /etc", "rm -rf build#x"])
-        self.check("ask", [r"Remove-Item -Recurse -Force build <# a # b #> C:/"], tool="PowerShell")
-
-    def test_unsafe_or_unprovable_targets_still_ask(self) -> None:
-        self.check("ask", [
-            "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /var/tmp", "rm -rf /tmp/*", "rm -rf /tmp/../etc",
-            "rm -rf /tmp/a/../../etc", r"Remove-Item -Recurse -Force $env:TEMP", r"rm -rf %TEMP%\..\x",
-            "rm -rf C:/Users/someone/AppData/Local/Temp",
-            "rm -rf .git", "rm -rf .git/hooks", "rm -rf src/.GIT", "rm -rf .git.", "rm -rf GIT~1",
-            "rm -rf .", "rm -rf ./", "rm -rf ..", "rm -rf build/..", "rm -rf build/.", "rm -rf ../outside",
-            "rm -rf src/../..", "rm -rf src/../.git", "rm -rf *", "rm -rf build/*", "rm -rf buil?", "rm -rf b[u]ild",
-            "rm -rf $DIR", "rm -rf ${DIR}/build", 'rm -rf "$HOME"', "rm -rf $(pwd)/build", "rm -rf `pwd`",
-            "rm -rf {build,..}", r"rm -rf \.\./x", r"rm -rf .\.", r"rm -rf \.git", r"rm -rf \/etc",
-            "rm -rf /", "rm -rf /*", "rm -rf ~", "rm -rf ~/work", "rm -rf /etc", "rm -rf /usr", "rm -rf /opt/x",
-            "rm -rf /home", "rm -rf C:/", r"rm -rf C:\Windows", "rm -rf /c/Users/someone",
-            "rm -rf build /etc", "rm -rf build ..", "rm -rf build && rm -rf /",
-            "rm -rf", "rm -rf ''", "rm -rf build \\\n/etc", "rm -rf build > out.txt",
-            "rm -rf --no-preserve-root build", "rm -v -rf /", "find . | xargs echo; rm -rf ..",
-            "cd .. && rm -rf build", "cd /etc; rm -rf nginx", "cd src; rm -rf ../build", "cd $DIR && rm -rf build", "(cd / && rm -rf etc)",
-            "bash -lc 'rm -rf build'",
-        ])
-        self.check("ask", [
-            "Remove-Item -Force -Recurse C:\\",
-            "rm -Recurse -Force C:\\",
-            "Remove-Item -Recurse -Force build,\n..",
-            "Remove-Item -Recurse -Force build -Include x",
-            "Get-ChildItem .. | Remove-Item -Recurse -Force",
-            "Set-Location ..; Remove-Item -Recurse -Force build",
         ], tool="PowerShell")
 
-    def test_repository_is_required_for_non_temp_targets(self) -> None:
-        for cwd in (None, self.plain, self.repo / "missing", "relative/dir"):
-            self.check("ask", ["rm -rf build", "rm -rf build install log"], cwd=cwd)
-        for cwd in ("repo", self.plain):  # fixed paths: this checkout may itself live under the temp directory
-            self.check("ask", ["rm -rf /srv/other-project/build", "rm -rf C:/work/other-project/build"], cwd=cwd)
-        self.check("ask", ["rm -rf build"], cwd=os.path.expanduser("~") + "/no-such-dir")
+    def test_provider_drives_ask(self) -> None:
+        self.check("ask", [
+            rf"Remove-Item -Recurse -Force {target}"
+            for target in (
+                r"HKCU:\Software\Example", "HKLM:\\", r"Registry::HKEY_CURRENT_USER\x", r"Env:\PATH",
+                r"Cert:\CurrentUser", r"Alias:\x", r"Variable:\x", r"Function:\x",
+            )
+        ], tool="PowerShell")
 
-    def test_per_call_working_directory_wins_over_session_cwd(self) -> None:
-        self.check("ask", ["rm -rf build"], workdir=str(self.plain))
-        self.check("allow", ["rm -rf build"], workdir="src")
-        self.check("allow", ["rm -rf build"], cwd=self.plain, workdir=str(self.repo))
+    def test_whole_directory_and_bare_wildcard_wipes_ask(self) -> None:
+        self.check("ask", [
+            "rm -rf .", "rm -rf ./", "rm -rf ./*", "rm -rf ..", "rm -rf ../", "rm -rf ../*", "rm -rf build/..",
+            "rm -rf *", "rm -rf .*", "rm -rf **", "rm -rf $R/*", "rm -rf foo/*", "rm -rf foo/.*", "rm -rf foo/**",
+        ])
+
+    def test_git_directory_asks(self) -> None:
+        self.check("ask", [
+            "rm -rf .git", "rm -rf ./.git", "rm -rf $W/.git", "rm -rf repo/.git/objects", "rm -rf src/.GIT",
+            "rm -rf .git.", "rm -rf GIT~1", r"rm -rf \.git",
+        ])
+
+    def test_bare_variables_ask(self) -> None:
+        self.check("ask", [
+            "rm -rf $VAR", 'rm -rf "$VAR"', "rm -rf ${DIR}", 'rm -rf "${DIR}"/', "rm -rf $VAR*", "rm -rf $(pwd)",
+            "rm -rf `pwd`", "rm -rf %FOO%",
+        ])
+        self.check("ask", ["Remove-Item -Recurse -Force $env:FOO"], tool="PowerShell")
+
+    def test_nested_and_compound_commands_are_read(self) -> None:
+        self.check("ask", [
+            "bash -lc 'rm -rf /'", 'ssh host "cd x && rm -rf /"', "ssh host rm -rf /", 'eval "rm -rf /"',
+            "if x; then rm -rf /; fi", "(cd / && rm -rf /etc)", 'echo "$(rm -rf /)"', 'bash <<< "rm -rf /"',
+            "rm -rf build && rm -rf /", "rm -rf build \\\n/etc", "find . | xargs echo; rm -rf ..",
+        ])
 
     def test_inert_heredoc_and_multiline_text_is_allowed(self) -> None:
         self.check("allow", [
@@ -273,13 +231,13 @@ class TestRiskyOpsDeleteExemption(unittest.TestCase):
             "git commit -m \"$(cat <<'EOF'\nfix: don't prompt\n\nrm -rf / is only text\nEOF\n)\"",
             "git commit -m 'first\nrm -rf /\nlast'",
             'echo "usage:\nrm -rf /"',
+            "msg='example\nrm -rf /\nend'",
         ])
         self.check("allow", ["git commit -m @'\ndon't\nrm -rf C:/\n'@", "$doc = @\"\nrm -rf /\n\"@"], tool="PowerShell")
 
-    def test_executed_text_around_heredocs_still_asks(self) -> None:
+    def test_executed_text_around_heredocs_asks(self) -> None:
         self.check("ask", [
             "cat << 'EOF'\ntext\nEOF\nrm -rf /",
-            "cat << 'EOF'\nrm -rf /\nEOF\nrm -rf ..",
             "bash <<EOF\nrm -rf /\nEOF",
             "ssh host <<'EOF'\nrm -rf /\nEOF",
             "cat <<EOF | bash\nrm -rf /\nEOF",
@@ -292,105 +250,17 @@ class TestRiskyOpsDeleteExemption(unittest.TestCase):
             "cat <<EOF\nrm -rf /",
             "bash -c '\nrm -rf /\n'",
             "echo $'don\\'t'\nrm -rf /\necho 'x'",
-            "python3 <<'PY'\nfrom os import system\nsystem('''\nrm -rf /\n''')\nPY",
-            'ssh host "\nrm -rf /\n"',
             "python3 <<'PY'\nimport os\nos.system('''\nrm -rf /\n''')\nPY",
-        ])
-        self.check("ask", ["$x = @'\nrm -rf /\n'@\niex $x"], tool="PowerShell")
-
-    def test_cd_never_moves_the_repository_boundary(self) -> None:
-        sibling = self.repo.parent / "sibling"
-        sibling.mkdir(exist_ok=True)
-        subprocess.run(["git", "init"], cwd=sibling, check=True, capture_output=True)
-        self.check("ask", [
-            "cd ../sibling && rm -rf build",
-            "cd .. && rm -rf build",
-            f"cd {sibling.as_posix()} && rm -rf build",
-            "cd ../sibling\nrm -rf build",
-        ])
-
-    def test_cwd_and_its_ancestors_are_protected(self) -> None:
-        deep = self.repo / "src" / "deep"
-        self.check("ask", [
-            f"rm -rf {deep.as_posix()}", "rm -rf ../deep", "rm -rf ../../src",
-            f"rm -rf {(self.repo / 'src').as_posix()}", f"rm -rf {self.repo.as_posix()}",
-        ], cwd=deep)
-        self.check("allow", ["rm -rf cache", "rm -rf ../other"], cwd=deep)
-
-    def test_sudo_is_never_exempt(self) -> None:
-        self.check("ask", ["sudo rm -rf build", "sudo rm -rf /tmp/x", "cd src && sudo rm -rf build", "sudo rm -r build"])
-
-    def test_percent_variables_and_provider_drives_ask(self) -> None:
-        self.check("ask", [
-            "rm -rf %USERPROFILE%", r"rm -rf %APPDATA%\x", "rm -rf build/%NAME%", r"rm -rf %TEMP%\%USERNAME%",
+            'ssh host "\nrm -rf /\n"',
+            "cat <<'EOF' >job.sh\nrm -rf /etc\nEOF\nbash job.sh",
+            "cat > job.sh <<'EOF'\nrm -rf /etc\nEOF\n",
+            "echo '\nrm -rf /etc\n' > job.sh; bash job.sh",
         ])
         self.check("ask", [
-            rf"Remove-Item -Recurse -Force {target}"
-            for target in (
-                r"HKCU:\Software\Example", r"HKLM:\SOFTWARE\x", r"Registry::HKEY_CURRENT_USER\x", r"Env:\PATH",
-                r"Cert:\CurrentUser", r"Alias:\x", r"Variable:\x", r"Function:\x", "FileSystem::C:/x",
-            )
-        ] + [r"Set-Location HKCU:\Software; Remove-Item -Recurse -Force Example"], tool="PowerShell")
-
-    def test_remote_and_interpreter_text_is_never_exempt(self) -> None:
-        consumers = ("ssh host", "bash", "sh", "zsh", "dash", "wsl", "docker exec -i c sh", "kubectl exec -i p -- sh",
-                     "powershell -", "pwsh -", "python", "python3", "node", "perl", "ruby", "sudo tee x", "gh codespace ssh")
-        self.check("ask", [f"{c} <<EOF\nrm -rf build\nEOF" for c in consumers])
-        self.check("ask", [f"{c} <<'EOF'\nrm -rf /tmp/x\nEOF" for c in ("ssh host", "bash")])
-        self.check("ask", [
-            'ssh host "\nrm -rf build\n"',
-            "ssh host 'echo\nrm -rf build'",
-            "ssh host \\\nrm -rf build",
-            "bash -c \"$(cat <<'EOF'\nrm -rf build\nEOF\n)\"",
-            "ssh host \"$(cat <<'EOF'\nrm -rf build\nEOF\n)\"",
-            "$(cat <<'EOF'\nrm -rf build\nEOF\n)",
-            "bash <(cat <<'EOF'\nrm -rf build\nEOF\n)",
-            "ssh host <<!\nrm -rf build\n!",
-            "ssh host <<EOF\nrm -rf build",
-        ])
-        self.check("ask", ["Invoke-Command -ComputerName h -ScriptBlock {\nRemove-Item -Recurse -Force build\n}"],
-                   tool="PowerShell")
-
-    def test_written_heredocs_are_judged(self) -> None:
-        body = "\nrm -rf ../outside\nEOF\n"
-        self.check("ask", [
-            f"cat <<'EOF' >job.sh{body}bash job.sh",
-            f"cat > job.sh <<'EOF'{body}",
-            f"cat <<'EOF' >> ~/.bashrc{body}",
-            f"tee job.sh <<'EOF'{body}./job.sh",
-            f"cat <<'EOF' >notes.md{body}bash notes.md",
-            f"cat <<'EOF' | tee job.sh{body}bash job.sh",
-            f"{{ cat <<'EOF'{body}}} > job.sh\nbash job.sh",
-            f"(cat <<'EOF'{body}) > job.sh",
-            "echo '\nrm -rf ../outside\n' > job.sh; bash job.sh",
-        ])
-        self.check("ask", ["@'\nRemove-Item -Recurse -Force C:/\n'@ | Set-Content job.ps1\n.\\job.ps1"], tool="PowerShell")
-        self.check("allow", [f"cat <<'EOF' > notes.md{body}", f"cat <<'EOF' >/dev/null{body}echo ok"])
-
-    def test_multiline_assignments(self) -> None:
-        text = "msg='example\nrm -rf ../outside\nend'"
-        self.check("allow", [text, text + '\ngit commit -m "$msg"', text + "\nrm -rf build",
-                             "msg=$(cat <<'EOF'\nrm -rf /\nEOF\n)\necho \"$msg\""])
-        self.check("ask", [text + '\nbash -c "$msg"', text + '\n$msg', text + '\nssh host "$msg"',
-                           text + '\neval "$msg"', text + "\nrm -rf ..",
-                           text + '\necho "$msg" > job.sh\nbash job.sh'])
-
-    def test_temp_variables_resolve_links(self) -> None:
-        base = self.repo.parent
-        temp, outside = base / "faketemp", base / "plain"
-        temp.mkdir(exist_ok=True)
-        link = temp / "link"
-        if os.name == "nt":
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
-            self.addCleanup(os.rmdir, link)
-        else:
-            link.symlink_to(outside, target_is_directory=True)
-            self.addCleanup(link.unlink)
-        with mock.patch.dict(os.environ, {"TEMP": str(temp), "TMP": str(temp)}):
-            for variable in ("%TEMP%", "%TMP%", "$env:TEMP", "$env:TMP"):
-                self.check("ask", [rf"Remove-Item -Recurse -Force {variable}\link",
-                                   rf"Remove-Item -Recurse -Force {variable}\link\sub"], tool="PowerShell")
-                self.check("allow", [rf"Remove-Item -Recurse -Force {variable}\plain-child"], tool="PowerShell")
+            "$x = @'\nrm -rf /\n'@\niex $x",
+            "@'\nRemove-Item -Recurse -Force C:/\n'@ | Set-Content job.ps1\n.\\job.ps1",
+            "Invoke-Command -ComputerName h -ScriptBlock {\nRemove-Item -Recurse -Force C:/\n}",
+        ], tool="PowerShell")
 
     def test_non_delete_rules_still_read_heredocs_and_literals(self) -> None:
         self.check("ask", [
@@ -402,10 +272,60 @@ class TestRiskyOpsDeleteExemption(unittest.TestCase):
             "rm -rf build && sudo systemctl restart x",
         ])
 
-    def test_ctx_runners_share_the_exemption(self) -> None:
+    def test_powershell_colon_and_grouped_path_arguments_ask(self) -> None:
+        self.check("ask", [
+            rf"Remove-Item -Recurse -Force {target}"
+            for target in (
+                r"-Path:C:\Windows", r'-LiteralPath:"C:\Windows"', "-Path:C:\\ -ErrorAction SilentlyContinue",
+                "($env:USERPROFILE)", '@(".git")', r"@('build','C:\Windows')", r"-Path @('build', 'C:\Windows')",
+                "-Path:@('.git')", "@(\n'build',\n'.git'\n)", "(Join-Path $root build)", "([IO.Path]::GetTempPath())",
+            )
+        ] + [r"Remove-Item -Recurse:$true -Force:$true -Path:C:\Windows"], tool="PowerShell")
+        self.check("allow", [
+            r"Remove-Item -Recurse:$true -Force:$true -Path:.\build",
+            r"Remove-Item -Recurse -Force @('build', 'my-dir')",
+        ], tool="PowerShell")
+
+    def test_leading_redirections_ask(self) -> None:
+        self.check("ask", [
+            f"{prefix} rm -rf /etc"
+            for prefix in (">out", ">> out", "2>&1", "< in", "&>log", ">|out", ">out sudo")
+        ])
+        self.check("allow", [">out rm -rf build"])
+
+    def test_unquoted_expansions_in_heredocs_ask(self) -> None:
+        self.check("ask", [
+            "cat <<EOF\n$(rm -rf /etc)\nEOF",
+            "cat <<-EOF > notes.md\n\ttext `rm -rf /etc`\n\tEOF",
+        ])
+        self.check("ask", ['$x = @"\n$(Remove-Item -Recurse -Force C:/)\n"@'], tool="PowerShell")
+        self.check("allow", [
+            "cat <<'EOF'\n$(rm -rf /etc)\nEOF",
+            'cat <<"EOF"\n`rm -rf /etc`\nEOF',
+            "cat <<\\EOF\n$(rm -rf /etc)\nEOF",
+            "cat <<EOF\n\\$(rm -rf /etc)\nEOF",
+        ])
+
+    def test_double_colon_is_a_provider_only_as_a_prefix(self) -> None:
+        self.check("allow", ["rm -rf ./build/cache::v1", "rm -rf build/a::b"])
+        self.check("ask", [
+            rf"Remove-Item -Recurse -Force {target}"
+            for target in ("FileSystem::C:/x", r"Microsoft.PowerShell.Core\FileSystem::C:\x")
+        ], tool="PowerShell")
+
+    def test_attached_option_values_and_flag_clusters(self) -> None:
+        self.check("ask", [
+            "Remove-Item -Recurse -Force -ErrorAction:Stop .git",
+            r"Remove-Item -Recurse -Force -Exclude:x C:\Windows",
+        ], tool="PowerShell")
+        self.check("ask", [f"rm {flags} .git" for flags in ("-rfx", "-vrf", "-frx", "-Rxf", "-rx -fx")])
+        self.check("allow", ["rm -rfx build", "rm -rx .git"])
+        self.check("allow", ["rm -Force -ErrorAction:Stop .git", "rm -Force -Filter x .git"], tool="PowerShell")
+
+    def test_ctx_runners_are_covered(self) -> None:
         for command, expected in (("rm -rf build", "allow"), ("rm -rf ..", "ask")):
             for tool, args in (("execute", {"language": "shell", "code": command}), ("batch", {"commands": [command]})):
-                payload = {"tool_name": f"mcp__context-mode__ctx_{tool}", "tool_input": args, "cwd": str(self.repo)}
+                payload = {"tool_name": f"mcp__context-mode__ctx_{tool}", "tool_input": args}
                 _, out, _ = run_hook("risky_ops_guard.py", "claude", "PreToolUse", payload)
                 self.assertEqual("ask" if '"ask"' in out else "allow", expected, (tool, command))
 

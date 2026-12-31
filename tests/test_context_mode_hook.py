@@ -618,9 +618,9 @@ RM = "r" + "m -r" + "f"
 class TestCtxGuardParity(unittest.TestCase):
     """ctx_execute(code) and ctx_batch(commands) get the same verdicts as the same text in the agent's shell tool."""
 
-    RISKY = (RM + " tmpdir", "git reset --" + "hard HEAD~1", "echo start\nsudo systemctl restart nginx", "ls && git push --force origin main", "cd x; git clean -" + "fd")
+    RISKY = (RM + " /etc/tmpdir","git reset --" + "hard HEAD~1", "echo start\nsudo systemctl restart nginx", "ls && git push --force origin main", "cd x; git clean -" + "fd")
     SAFE = ("echo hi", "git status", "grep -rn foo src | head", "rm notes.txt", "git push origin feature", "systemctl status nginx",
-            "print('" + RM + " is dangerous')", "python -m pytest -q", "ls tmpdir")
+            "print('" + RM + " is dangerous')", "python -m pytest -q", "ls tmpdir", RM + " tmpdir")
 
     def args_for(self, text):
         return {"execute": {"language": "shell", "code": text}, "batch": {"commands": [text], "queries": ["x"]}}
