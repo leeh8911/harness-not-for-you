@@ -2,16 +2,6 @@ const { workflow, agent, step, ask, title, tags, stop } = T3;
 
 /* @models-start */
 const MODELS = {
-  "codexSol": {
-    "instanceId": "codex",
-    "model": "gpt-6.2-sol",
-    "options": [
-      {
-        "id": "reasoningEffort",
-        "value": "medium"
-      }
-    ]
-  },
   "codexAstra": {
     "instanceId": "codex",
     "model": "gpt-6.3-astra",
@@ -121,7 +111,7 @@ function effortBrief(payload: typeof Payload.Type) {
 const RiskLevel = Schema.Literals(["standard", "high-risk"]);
 const ScopeLevel = Schema.Literals(["local", "cross-module"]);
 const SpecClarity = Schema.Literals(["clear", "ambiguous"]);
-const PlannerChoice = Schema.Literals(["auto", "codexSol", "codexAstra", "claudeOpus", "geminiNeon"]);
+const PlannerChoice = Schema.Literals(["auto", "codexAstra", "claudeOpus", "geminiNeon"]);
 const DesignReviewChoice = Schema.Literals(["auto", "claude", "gemini", "both"]);
 
 const Payload = Schema.Struct({
@@ -540,14 +530,14 @@ const runDevelopmentPass = Effect.fn(
       : "\n단위 테스트 명령어가 지정되지 않았으므로 저장소의 기존 테스트 프레임워크와 실행 명령어를 파악해 제시하세요.";
 
     // =========================================================================
-    // STAGE 0: 트리아지 & 작업 프로파일 분류 (GPT-6.2-Sol, 읽기 전용)
+    // STAGE 0: 트리아지 & 작업 프로파일 분류 (Gemini 4 Neon, 읽기 전용)
     // =========================================================================
-    const classify = (step: string, brief: string) => agent(route(step, MODELS.codexSol), {
+    const classify = (step: string, brief: string) => agent(route(step, MODELS.geminiNeon), {
       project: payload.project,
-      model: MODELS.codexSol,
+      model: MODELS.geminiNeon,
       workspace: { type: "root" },
       runtimeMode: "full-access",
-      title: "0. 트리아지 및 작업 분류 (GPT-6.2-Sol)",
+      title: "0. 트리아지 및 작업 분류 (Gemini 4 Neon)",
       timeout: "15 minutes",
       returns: TriageResult,
       brief:
@@ -584,7 +574,7 @@ const runDevelopmentPass = Effect.fn(
     const triageInput = reopening
       ? `${requirements}\n\n사용자가 상위 결정을 다시 논의하기로 했습니다. 아래 내용은 아직 합의하지 않은 제안입니다. 첫 질문을 작성하세요.\n${reopening}`
       : requirements;
-    let triage = yield* classify(stepKey("triage-sol"), triageInput);
+    let triage = yield* classify(stepKey("triage-neon"), triageInput);
     const firstQuestion = triage.value.intentQuestion ?? (reopening
       ? `기존 목적과 완료 조건 중 어느 부분을 수정해야 할까요?\n재논의 사유: ${reopening}`
       : null);
@@ -616,8 +606,8 @@ const runDevelopmentPass = Effect.fn(
           break;
         }
         if (reply.value.choice === "save-and-finish") {
-          const saved = yield* agent(route(stepKey("save-confirmed-intent"), MODELS.codexSol), {
-            project: payload.project, model: MODELS.codexSol, workspace: { type: "root" },
+          const saved = yield* agent(route(stepKey("save-confirmed-intent"), MODELS.geminiNeon), {
+            project: payload.project, model: MODELS.geminiNeon, workspace: { type: "root" },
             title: "확정한 의도 문서 저장", timeout: "15 minutes",
             returns: Schema.Struct({ path: Schema.NonEmptyString }),
             brief: `사용자가 지정한 프로젝트 내 경로에 아래 Markdown을 그대로 저장하고 다시 읽어 내용이 같은지 확인하세요. ` +
@@ -626,7 +616,7 @@ const runDevelopmentPass = Effect.fn(
           });
           return { status: "intent-confirmed" as const, intentPath: saved.value.path, intentMarkdown: turn.text };
         }
-        const next = yield* agent(route(stepKey(`interview-turn-${round}`), MODELS.codexSol), {
+        const next = yield* agent(route(stepKey(`interview-turn-${round}`), MODELS.geminiNeon), {
           thread: triage.thread, timeout: "15 minutes", returns: InterviewTurn,
           brief: `interview-me 스킬을 읽고 적용하세요. 사용자는 T3 질문 창에서 응답합니다. 파일을 수정하거나 설계하지 마세요.\n` +
             `직전 ${question ? "질문" : "의도 요약"}:\n${turn.text}\n사용자 답변:\n${reply.value.reason}\n\n` +
@@ -699,33 +689,18 @@ const runDevelopmentPass = Effect.fn(
     let designRouteLabel = "";
 
     const requestedPlanner = payload.planner ?? "auto";
-    const resolvedPlanner: "codexSol" | "codexAstra" | "claudeOpus" | "geminiNeon" =
+    const resolvedPlanner: "codexAstra" | "claudeOpus" | "geminiNeon" =
       requestedPlanner !== "auto"
         ? requestedPlanner
         : simple && difficulty === "standard"
-          ? "codexSol"
+          ? "geminiNeon"
           : "codexAstra";
 
     const planModel = resolvedPlanner === "codexAstra" ? planAstra.model : MODELS[resolvedPlanner];
     const elevatedPlan = resolvedPlanner === "codexAstra" && ["xhigh", "max", "ultra"].includes(planAstra.effort);
     const implementation = elevatedPlan ? routine : astra;
 
-    if (resolvedPlanner === "codexSol") {
-      plannerProvider = "codex";
-      designRouteLabel = "설계: GPT-6.2-Sol";
-      const res = yield* agent(route(stepKey("plan-sol"), planModel), {
-        project: payload.project,
-        model: MODELS.codexSol,
-        workspace: { type: "root" },
-        runtimeMode: "full-access",
-        title: "1A. 설계·Intent-Gap·TDD 계획 (GPT-6.2-Sol)",
-        timeout: "35 minutes",
-        returns: FinalPlan,
-        brief: `당신은 소프트웨어 아키텍트입니다. 파라미터·구조 정리와 Intent-Gap 분석, 검증 시나리오, TDD 계획을 간결하고 정확하게 작성하세요.\n\n${planBriefBase}`,
-      });
-      plan = res.value;
-      planThread = res.thread;
-    } else if (resolvedPlanner === "codexAstra") {
+    if (resolvedPlanner === "codexAstra") {
       plannerProvider = "codex";
       designRouteLabel = `설계: ${planAstra.label}`;
       const res = yield* agent(route(stepKey("plan-astra"), planModel), {
@@ -748,10 +723,10 @@ const runDevelopmentPass = Effect.fn(
         model: MODELS.geminiNeon,
         workspace: { type: "root" },
         runtimeMode: "full-access",
-        title: "1A. 다중 모듈 설계·Intent-Gap·TDD 계획 (Gemini 4 Neon)",
+        title: "1A. 설계·Intent-Gap·TDD 계획 (Gemini 4 Neon)",
         timeout: "45 minutes",
         returns: FinalPlan,
-        brief: `당신은 다중 모듈 통합 아키텍트입니다. 넓은 코드베이스 맥락을 통합해 설계, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
+        brief: `당신은 소프트웨어 아키텍트입니다. 작업 범위에 필요한 코드베이스 맥락을 통합해 설계, Intent-Gap 분석, 검증 시나리오, TDD 계획을 작성하세요.\n\n${planBriefBase}`,
       });
       plan = res.value;
       planThread = res.thread;
@@ -798,7 +773,7 @@ const runDevelopmentPass = Effect.fn(
       if (plannerProvider === "claude") return [geminiRev];
       if (plannerProvider === "gemini") return [claudeRev];
 
-      // Planner is Codex (Astra / Sol)
+      // Planner is Codex (Astra)
       const needsBoth =
         scope === "cross-module" &&
         (riskLevel === "high-risk" ||

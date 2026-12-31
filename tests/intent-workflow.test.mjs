@@ -102,7 +102,7 @@ const audit = (questions) => ({ value: {
 
 test("a clear request uses the original task and context without an interview", () => {
   const run = start();
-  run.send("triage-sol", triage());
+  run.send("triage-neon", triage());
   assert.equal(run.current.name, "plan-astra");
   assert.match(run.current.options.brief, /original request/);
   assert.match(run.current.options.brief, /original context/);
@@ -110,7 +110,7 @@ test("a clear request uses the original task and context without an interview", 
 
 test("a correction and explicit confirmation precede a clean planning handoff", () => {
   const run = start();
-  run.send("triage-sol", triage("Question with tentative hypothesis"));
+  run.send("triage-neon", triage("Question with tentative hypothesis"));
   assert.equal(run.current.options.choices[0].requireReason, true);
   run.send("intent-interview-0", reply("answer", "discarded answer"));
   run.send("interview-turn-0", turn("statement", "first draft"));
@@ -134,7 +134,7 @@ test("a correction and explicit confirmation precede a clean planning handoff", 
 
 test("saving the confirmed statement ends the run before planning", () => {
   const run = start();
-  run.send("triage-sol", triage("why?"));
+  run.send("triage-neon", triage("why?"));
   run.send("intent-interview-0", reply("answer", "because"));
   run.send("interview-turn-0", turn("statement", "confirmed requirements"));
   run.send("intent-interview-1", reply("save-and-finish", "docs/intent.md"));
@@ -147,20 +147,20 @@ test("saving the confirmed statement ends the run before planning", () => {
 
 test("withdrawing the interview leaves auto-approved development stopped", () => {
   const run = start();
-  run.send("triage-sol", triage("why?"));
+  run.send("triage-neon", triage("why?"));
   run.send("intent-interview-0", null);
   assert.match(run.current.name, /종료/);
 });
 
 test("a material conflict reopens the interview and reclassifies the revised goal", () => {
   const run = start({ astraEffort: "xhigh", astraReason: "incompatible coordinate contracts" });
-  run.send("triage-sol", triage());
+  run.send("triage-neon", triage());
   assert.equal(run.current.effort, "xhigh");
   run.send("plan-astra", plan);
   run.send("design-review-claude-0", audit([question]));
   run.send("revisit-intent-0", reply("reopen-interview"));
   assert.match(run.current.options.brief, /Expand the goal/);
-  run.send("intent-revision-1-triage-sol", triage("which goal?"));
+  run.send("intent-revision-1-triage-neon", triage("which goal?"));
   run.send("intent-revision-1-intent-interview-0", reply("answer", "new goal"));
   run.send("intent-revision-1-interview-turn-0", turn("statement", "revised purpose and goal"));
   run.send("intent-revision-1-intent-interview-1", reply("confirm-and-design"));
@@ -172,7 +172,7 @@ test("a material conflict reopens the interview and reclassifies the revised goa
 
 test("keeping the agreed goal removes the conflicting proposal before TDD", () => {
   const run = start();
-  run.send("triage-sol", triage());
+  run.send("triage-neon", triage());
   run.send("plan-astra", plan);
   run.send("design-review-claude-0", audit([question]));
   run.send("revisit-intent-0", reply("keep-intent"));
@@ -183,7 +183,7 @@ test("keeping the agreed goal removes the conflicting proposal before TDD", () =
 });
 
 const astra = "gpt-6.3-astra";
-const sol = "gpt-6.2-sol";
+const neonModel = "gemini-4-neon";
 const phase = { thread: "writer", value: {
   testFiles: [], changedFiles: [], summary: "done",
 } };
@@ -202,8 +202,8 @@ function develop(input, profile = {}) {
   const run = start(input);
   const classification = triage();
   Object.assign(classification.value, profile);
-  assert.equal(run.current.model, sol);
-  run.send("triage-sol", classification);
+  assert.equal(run.current.model, neonModel);
+  run.send("triage-neon", classification);
   return run;
 }
 
@@ -217,7 +217,7 @@ test("all standalone model blocks match the source registry and use the same eff
     shared ??= policy;
     assert.equal(policy, shared);
   }
-  assert.equal(models.codexSol.model, sol);
+  assert.equal(models.geminiNeon.model, neonModel);
   assert.equal(models.codexAstra.model, astra);
   assert.equal(models.codexAstra.options[0].value, "medium");
 });
@@ -230,10 +230,10 @@ test("direct T3 delegation names the option and the driving and approval boundar
   assert.match(instructions, /주행.*다른 계열.*실기기.*승인/);
 });
 
-test("simple tuning keeps Sol and the TDD thread, then Astra verifies independently", () => {
+test("simple tuning keeps Neon planning and the TDD thread, then Astra verifies independently", () => {
   const run = develop({}, { simpleTuningOrCleanup: true });
-  assert.equal(run.current.model, sol);
-  run.send("plan-sol", plan);
+  assert.equal(run.current.model, neonModel);
+  run.send("plan-neon", plan);
   run.send("design-review-claude-0", audit([]));
   const author = run.current.model;
   run.send("tdd-red", phase);
@@ -737,7 +737,7 @@ test("the verifier gets requirements and user decisions, not the design or imple
     verificationScenarios: [{ id: "S1", title: "SECRET scenario", category: "unit",
       preconditions: "p", action: "a", expectedOutcome: "e" }],
   } };
-  run.send("plan-sol", designed);
+  run.send("plan-neon", designed);
   run.send("design-review-claude-0", audit([{ ...question, question: "Keep the old column?",
     alternatives: ["keep column", "drop column"], recommended: "SECRET recommended",
     tradeoff: "SECRET tradeoff", revisesIntent: false }]));
@@ -803,7 +803,7 @@ test("delegated defaults reach the verifier as bare options, without the designe
   const run = develop({}, { simpleTuningOrCleanup: true });
   const gap = (id, recommended) => ({ ...question, id, question: `${id}?`, revisesIntent: false,
     alternatives: [`${id} keep`, `${id} keep all`, `${id} drop`], recommended, tradeoff: "SECRET tradeoff" });
-  run.send("plan-sol", plan);
+  run.send("plan-neon", plan);
   run.send("design-review-claude-0", audit([
     gap("exact", "exact keep is unsafe. Use the last option instead."),
     gap("same", "same keep all"),

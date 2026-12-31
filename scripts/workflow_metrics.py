@@ -9,7 +9,7 @@ import sys
 
 
 REGISTRY = pathlib.Path(__file__).resolve().parents[1] / "workflows" / "models.json"
-HISTORICAL_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.2-astra"}
+HISTORICAL_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.2-astra", "gpt-6.2-sol"}
 MODELS = {item["model"] for item in json.loads(REGISTRY.read_text(encoding="utf-8")).values()} | HISTORICAL_MODELS
 EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 WORKFLOWS = {"autonomous-dev", "cross-review", "root-cause-fix"}

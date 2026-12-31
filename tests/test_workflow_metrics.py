@@ -118,6 +118,16 @@ class TestMetrics(unittest.TestCase):
         self.assertNotIn("failedTests", agent)
         self.assertNotIn("usage", agent)
 
+    def test_retired_sol_runs_keep_their_model_and_stage(self):
+        record = metrics({
+            "run": {"workflow": "autonomous-dev", "status": "completed"},
+            "steps": [{"kind": "agent", "name": name, "status": "completed"}
+                      for name in ("triage-sol/gpt-6.2-sol/medium", "plan-sol/gpt-6.2-sol/medium")],
+        })
+        self.assertEqual(
+            [(a["stage"], a["requestedModel"], a["requestedEffort"]) for a in record["agents"]],
+            [("triage", "gpt-6.2-sol", "medium"), ("plan", "gpt-6.2-sol", "medium")])
+
     def test_review_and_debug_indicators_are_not_counted_as_confirmed_defects(self):
         result = metrics({
             "run": {"workflow": "root-cause-fix", "status": "completed", "result": {"status": "needs-followup"}},

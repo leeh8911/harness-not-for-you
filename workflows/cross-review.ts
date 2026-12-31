@@ -2,16 +2,6 @@ const { workflow, agent, title, tags, stop } = T3;
 
 /* @models-start */
 const MODELS = {
-  "codexSol": {
-    "instanceId": "codex",
-    "model": "gpt-6.2-sol",
-    "options": [
-      {
-        "id": "reasoningEffort",
-        "value": "medium"
-      }
-    ]
-  },
   "codexAstra": {
     "instanceId": "codex",
     "model": "gpt-6.3-astra",
