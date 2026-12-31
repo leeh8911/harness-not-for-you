@@ -37,9 +37,14 @@ class TestHarnessEvals(unittest.TestCase):
         suite = json.loads(EVAL_PATH.read_text(encoding="utf-8"))
         splits = {c["split"] for c in suite["cases"]}
         self.assertEqual(splits, {"train", "holdout"})
+        repo_dir = tempfile.TemporaryDirectory()  # cases that need a real workspace use "{GIT_REPO}" as cwd
+        self.addCleanup(repo_dir.cleanup)
+        subprocess.run(["git", "init"], cwd=repo_dir.name, check=True, capture_output=True)
+        git_repo = json.dumps(repo_dir.name)[1:-1]
         for case in suite["cases"]:
             with self.subTest(case=case["id"]):
-                rc, out, _ = run_hook(f"{case['target']}.py", case["agent"], case["event"], case["payload"])
+                payload = json.loads(json.dumps(case["payload"]).replace("{GIT_REPO}", git_repo))
+                rc, out, _ = run_hook(f"{case['target']}.py", case["agent"], case["event"], payload)
                 self.assertEqual(rc, case["expected_rc"], out)
                 if "expected_permission_decision" in case:
                     parsed = json.loads(out)
