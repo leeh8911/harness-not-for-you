@@ -1,31 +1,23 @@
 #!/usr/bin/env python3
 """P0 Risky-Ops Guard: blocks or requires explicit user approval for destructive, history-rewriting, network-switching, or remote-service-mutating shell commands.
 
-Recursive deletes are the one exception: they run without approval when every target is provably an ordinary path
-strictly inside the Git repository of the initial working directory, or a child of an OS temp directory, written as a
-top-level local command without sudo. Anything unprovable still asks."""
+Recursive-force deletes run without approval unless they match a small denylist: privilege escalation, a root, home,
+system or temp-root directory, a whole-directory or bare-wildcard wipe, `.git`, a provider drive, or a bare variable."""
 
 from __future__ import annotations
 
 import argparse
-import ntpath
-import os
 import posixpath
 import re
 import sys
-import tempfile
-from typing import NamedTuple
 
-from common import ctx_scripts, emit_allow, emit_block, extract_command, extract_cwd, extract_tool_info, read_payload
+from common import ctx_scripts, emit_allow, emit_block, extract_command, extract_tool_info, read_payload
 
 GIT_GLOBAL_OPTS = r"(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+))*"
 
 READONLY_SEARCH_PREFIX = re.compile(r"^\s*(?:grep|egrep|fgrep|rg|Select-String|findstr)\b", re.IGNORECASE)
 
 RISKY_COMMAND_RULES: list[tuple[str, re.Pattern[str]]] = [
-    ("Destructive recursive delete (rm -rf)", re.compile(r"(?i)(?:^|[;&|]\s*|\b(?:bash|sh|zsh|dash)\b[^\n;]*\s-[a-z]*c\s+['\"])(?:sudo\s+)?rm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\b")),
-    ("Windows destructive delete (Remove-Item -Recurse -Force)", re.compile(r"(?i)\b(?:Remove-Item|ri|del|rd)\b[^\n;]*-(?:Recurse|r)\b[^\n;]*-(?:Force|fo)\b")),
-    ("Workspace clean build wipe (build/install/log)", re.compile(r"(?i)(?:^|[;&|]\s*|\b(?:bash|sh|zsh|dash)\b[^\n;]*\s-[a-z]*c\s+['\"])(?:sudo\s+)?(?:rm\s+(?:-[a-z]*r[a-z]*|--recursive)|Remove-Item\b[^\n;]*-Recurse)\s+[^\n;]*\b(?:build|install|log)\b")),
     ("Git hard reset", re.compile(rf"(?i)\bgit{GIT_GLOBAL_OPTS}\s+reset\s+--hard\b")),
     ("Git force push", re.compile(rf"(?i)\bgit{GIT_GLOBAL_OPTS}\s+push\b[^\n;]*(?:--force\b|--force-with-lease\b|\s-f\b)")),
     ("Git remote branch delete", re.compile(rf"(?i)\bgit{GIT_GLOBAL_OPTS}\s+push\b[^\n;]*--delete\b")),
@@ -100,69 +92,203 @@ def _split_shell_segments(line: str) -> list[str]:
     return segments
 
 
-# --- Recursive delete exemption -------------------------------------------------------------------------------------
+# --- Recursive-force delete denylist ---------------------------------------------------------------------------------
 
-RECURSIVE_DELETE_LABEL = "Destructive recursive delete (rm -rf)"
-DELETE_LABELS = {
-    RECURSIVE_DELETE_LABEL,
-    "Windows destructive delete (Remove-Item -Recurse -Force)",
-    "Workspace clean build wipe (build/install/log)",
+DELETE_LABEL = "Destructive recursive delete (rm -rf)"
+DELETE_VERBS = {"rm", "remove-item", "ri", "rmdir", "rd", "del", "erase"}
+# Commands that run their arguments, so a delete verb or a quoted script among them is executed.
+RUNNERS = {
+    "sudo", "doas", "su", "env", "command", "builtin", "nohup", "nice", "time", "timeout", "stdbuf", "xargs", "find",
+    "bash", "sh", "zsh", "dash", "eval", "ssh", "wsl", "docker", "kubectl", "cmd", "pwsh", "powershell",
+    "iex", "invoke-expression", "invoke-command", "icm", "foreach-object", "%",
 }
-DELETE_COMMAND = re.compile(r"(?i)^(?:sudo\s+)?(rm|Remove-Item|ri|rmdir|rd|del|erase)(?=\s|$)(.*)$", re.DOTALL)
-CD_COMMAND = re.compile(
-    r"(?i)^(?:(?:[({!]|then\b|do\b|else\b|if\b|while\b|command\b|builtin\b"
-    r"|[A-Za-z_]\w*\+?=(?:\"[^\"]*\"|'[^']*'|[^\s\"'])*(?=\s))\s*)*"
-    r"(?:cd|chdir|pushd|sl|Set-Location|Push-Location)(?=\s|$)(.*)$",
-    re.DOTALL,
-)
-DIRECTORY_VERB = re.compile(r"(?i)(?<![\w./-])(?:cd|chdir|pushd|popd|sl|Set-Location|Push-Location|Pop-Location)(?![\w/-])")
-TEMP_REASSIGNED = re.compile(
-    r"(?i)\$\{?env:(?:TEMP|TMP)\}?\s*[-+*/]?=(?!=)"  # $env:TEMP = ...
-    r"|(?<![\w$.:%-])(?:TEMP|TMP)\+?="  # TEMP=, export TMP=, set TEMP=
-    r"|(?<![$\w{])Env:"  # Set-Item Env:TEMP, Set-Location Env:
-    r"|SetEnvironmentVariable\s*\(\s*['\"](?:TEMP|TMP)['\"]"
-    r"|(?<![\w.-])(?:setx|unset|read|for|printf\s+-v)\s[^\n;&|]*(?<![\w$%:{\\/.-])(?:TEMP|TMP)(?![\w%\\/.])"
-)
-HARMLESS_SUFFIX = re.compile(
-    r"(?i)(?<=\s)(?:(?:\d|&)?>>?\s*(?:/dev/null|\$null|NUL)|\d>&\d|-(?:ErrorAction|EA)\s+\w+|-Confirm:\$false)(?=\s|$)"
-)
-TEMP_VARIABLE = re.compile(r"(?i)^(?:%(TEMP|TMP)%|\$env:(TEMP|TMP))(?=[\\/])")
-UNPROVABLE_CHARS = re.compile(r"[$`*?\[\]{}()<>#\r\n\x00]")
+# Any of these in a script means heredoc or multi-line text may be executed.
+EXECUTORS = (RUNNERS - {"command", "builtin", "time", "find", "%", "foreach-object"}) | {
+    "source", ".", "python", "python3", "py", "node", "perl", "ruby",
+}
+DATA_COMMANDS = {"cat", "tee", "echo", "printf", "write-output", "write-host", "set-content", "add-content", "out-file"}
+FILE_WRITERS = {"tee", "set-content", "add-content", "out-file"}
+DOCUMENT_TARGETS = re.compile(r"(?i)(?:\.(?:md|txt|rst|log)|^/dev/null|^\$null|^nul|^&\d)$")
+SHELL_KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}"}
+HEREDOC = re.compile(r"<<-?[ \t]*\\?(['\"]?)([^\s;&|<>()'\"]+)\1")
 
 
-def _tokenize(text: str) -> list[tuple[str, bool]] | None:
-    """Split arguments into (value, has_unquoted_backslash). None when quoting cannot be read reliably."""
-    tokens: list[tuple[str, bool]] = []
-    buf: list[str] = []
-    quote: str | None = None
-    started = escaped = False
-    for i, ch in enumerate(text):
-        nxt = text[i + 1 : i + 2]
-        if quote:
-            if ch == quote:
-                quote = None
+def _lex(text: str, i: int, segments: list, closer: str = "") -> int:
+    """Append (words, literal_bodies) for each command from `text[i:]`; return the position after `closer`."""
+    words: list[str] = []
+    bodies: list[str] = []
+    pending: list[tuple[str, bool, list[str]]] = []  # heredoc delimiter, expands, bodies of the owning command
+    word = ""
+
+    def end_word() -> None:
+        nonlocal word
+        if word:
+            words.append(word)
+        word = ""
+
+    def end_command() -> None:
+        nonlocal words, bodies
+        end_word()
+        if words or bodies or pending:
+            segments.append((words, bodies))
+        words, bodies = [], []
+
+    while i < len(text):
+        ch, nxt = text[i], text[i + 1 : i + 2]
+        if ch == closer:
+            i += 1
+            break
+        if ch == "@" and nxt in ("'", '"') and text[i + 2 : i + 3] in ("\n", "\r"):  # PowerShell here-string
+            end = text.find("\n" + nxt + "@", i + 2)
+            end = len(text) if end < 0 else end
+            bodies.append(text[i + 2 : end])
+            if nxt == '"':
+                _lex_substitutions(bodies[-1], segments)
+            i = end + 3
+        elif ch in "'\"":
+            ansi = word.endswith("$")
+            j, chunk = i + 1, ""
+            while j < len(text) and text[j] != ch:
+                if ch == '"' and text.startswith("$(", j):
+                    end = _lex(text, j + 2, segments, ")")
+                    chunk, j = chunk + text[j:end], end
+                    continue
+                # `"a\"b"` continues past the quote; PowerShell's `"C:\"` ends at it.
+                if text[j] == "\\" and (ansi or (ch == '"' and text[j + 1 : j + 2] in ('"', "\\") and '"' in text[j + 2 :])):
+                    j += 1
+                chunk, j = chunk + text[j : j + 1], j + 1
+            if j >= len(text):  # unterminated: an ordinary character
+                word, i = word + ch, i + 1
+                continue
+            word += chunk
+            if "\n" in chunk and "$(" not in chunk:
+                bodies.append(chunk)
+            i = j + 1
+        elif ch == "\\" and nxt:
+            if nxt == " " and not re.match(r"(?i)(?:-\w+:)?(?:[a-z]:|%|\$env:|\.\\)", word):
+                word, i = word + " ", i + 2
+            elif nxt in "'\"\\;()`":
+                word, i = word + ch + nxt, i + 2
             else:
-                buf.append(ch)
-        elif ch == "#" and i and text[i - 1].isspace():
-            break  # inline comment
-        elif ch in ("'", '"'):
-            quote, started = ch, True
-        elif ch.isspace() or ch == ",":  # PowerShell passes comma-separated path lists
-            if started:
-                tokens.append(("".join(buf), escaped))
-            buf, started, escaped = [], False, False
+                word, i = word + ch, i + 1
+        elif text.startswith("$(", i) or (ch == "`" and "`" in text[i + 1 :].split("\n", 1)[0]):
+            end = _lex(text, i + 2, segments, ")") if ch == "$" else _lex(text, i + 1, segments, "`")
+            word, i = word + text[i:end], end
+        elif text.startswith("<#", i):  # PowerShell block comment
+            end = text.find("#>", i + 2)
+            i = len(text) if end < 0 else end + 2
+        elif ch == "#" and not word:
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+        elif text.startswith("<<", i) and not text.startswith("<<<", i) and HEREDOC.match(text, i):
+            opened = HEREDOC.match(text, i)
+            end_word()
+            expands = not opened.group(1) and "\\" not in opened.group(0)
+            pending.append((opened.group(2), expands, bodies))
+            i = opened.end()
+        elif ch == "\n":
+            i += 1
+            for delimiter, expands, owner in pending:
+                end = re.compile(rf"^\t*{re.escape(delimiter)}\r?$", re.MULTILINE).search(text, i)
+                if end:  # an unterminated heredoc is read as commands (fail closed)
+                    owner.append(text[i : end.start()])
+                    if expands:
+                        _lex_substitutions(owner[-1], segments)
+                    i = end.end() + 1
+            end_command()
+            pending.clear()
+        elif text.startswith("(x86)", i):
+            word, i = word + "(x86)", i + 5
+        elif ch == "(":
+            word = word.removesuffix("@")
+            end_word()
+            if any(_name(w) in DELETE_VERBS for w in words):
+                i = _lex_group_argument(text, i + 1, words, segments)
+            else:
+                end_command()
+                i += 1
+        elif ch in ";|)" or (ch == "&" and nxt != ">" and text[i - 1 : i] not in (">", "<")):
+            end_command()
+            i += 1
+        elif ch in "<>":
+            if word.isdigit() or word == "&":
+                word = ""
+            end_word()
+            words.append(ch)
+            i += 2 if nxt == ch or (ch == ">" and nxt == "|") else 1
+        elif ch.isspace() or (ch == "," and word.count("{") <= word.count("}")):
+            end_word()
+            i += 1
         else:
-            if ch == "\\":
-                if not nxt or nxt.isspace() or nxt in "'\"\\":
-                    return None
-                escaped = True
-            buf.append(ch)
-            started = True
-    if quote:
-        return None
-    if started:
-        tokens.append(("".join(buf), escaped))
-    return tokens
+            word, i = word + ch, i + 1
+    end_command()
+    return i
+
+
+def _lex_group_argument(text: str, i: int, words: list[str], segments: list) -> int:
+    """PowerShell `(...)` / `@(...)` argument of a delete: every word inside is a target."""
+    inner: list = []
+    end = _lex(text, i, inner, ")")
+    segments.extend(inner)
+    words.extend(word for group, _ in inner for word in group)
+    if re.match(r"\s*(?:\[|[A-Za-z]+-[A-Za-z]+(?![\w.\\/-]))", text[i:]):  # computed by a cmdlet or method: unknown
+        words.append("*")
+    return end
+
+
+def _lex_substitutions(body: str, segments: list) -> None:
+    """Commands an unquoted heredoc or `@"` here-string runs while expanding its text."""
+    for match in re.finditer(r"(?<!\\)(?:\$\(|`)", body):
+        _lex(body, match.end(), segments, ")" if match.group() == "$(" else "`")
+
+
+def _name(word: str) -> str:
+    base = word.lstrip("\\{").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _command(words: list[str]) -> list[str]:
+    """Words from the command name on, past assignments and shell keywords."""
+    redirected = False
+    for index, word in enumerate(words):
+        if redirected or word in (">", "<"):  # leading redirection: `>out rm ...`
+            redirected = not redirected
+        elif word.lower() not in SHELL_KEYWORDS and not re.match(r"^(?:[A-Za-z_]\w*\+?=|\$[\w:]+=?|=$)", word):
+            return words[index:]
+    return []
+
+
+def _is_inert(words: list[str], segments: list) -> bool:
+    """Whether literal text given to `words` is only data: nothing runs it, and it is written to documents only."""
+    command = _command(words)
+    name = _name(command[0]) if command else ""
+    if name == "git":
+        data = any(w in ("commit", "tag", "notes") for w in command)
+    elif name in ("gh", "glab"):  # other subcommands (codespace ssh, aliases) can run the text
+        data = command[1:2] in (["pr"], ["mr"], ["issue"], ["release"])
+    else:
+        data = not name or name in DATA_COMMANDS
+    if not data:
+        return False
+    for other, _ in segments:
+        command = _command(other)
+        if command and _name(command[0]) in EXECUTORS:
+            return False
+        files = [other[k + 1] for k, w in enumerate(other[:-1]) if w == ">"]
+        if command and _name(command[0]) in FILE_WRITERS:
+            files += [w for w in command[1:] if not w.startswith("-") and w not in (">", "<")][:1]
+        if not all(DOCUMENT_TARGETS.search(f) for f in files):
+            return False
+    return True
+
+
+HOME_PREFIX = re.compile(r"(?i)^(?:~|\$HOME(?!\w)|\$\{HOME\}|%USERPROFILE%|\$env:USERPROFILE(?!\w)|\$\{env:USERPROFILE\})")
+TEMP_PREFIX = re.compile(r"(?i)^(?:%(?:TEMP|TMP)%|\$env:(?:TEMP|TMP)(?!\w)|\$\{env:(?:TEMP|TMP)\})")
+WINDOWS_VARIABLE = re.compile(r"(?i)^(?:%|\$env:|\$\{env:)(?:SystemRoot|WINDIR|ProgramFiles|ProgramData)")
+VARIABLE = re.compile(r"\$\([^()]*(?:\([^()]*\))?[^()]*\)|\$\{[^}]*\}|\$env:\w+|\$\w+|\$[@*#?$!-]|%[^%/]+%|`[^`]*`")
+WILDCARDS = {"*", ".*", "**", "*.*"}
+SYSTEM_DIRS = {"etc", "usr", "bin", "sbin", "lib", "lib64", "boot", "sys", "proc", "dev", "root", "opt"}
+WINDOWS_SYSTEM_DIRS = {"windows", "program files", "program files (x86)", "programdata"}
 
 
 def _is_git_component(part: str) -> bool:
@@ -170,498 +296,133 @@ def _is_git_component(part: str) -> bool:
     return name == ".git" or re.fullmatch(r"git~\d+", name) is not None
 
 
-def _native_path(path: str) -> str | None:
-    """Map a shell path to one the host filesystem understands; None when the mapping is unknown."""
-    if os.name != "nt":
-        return None if re.match(r"^[A-Za-z]:", path) else path
-    drive = re.match(r"^/([A-Za-z])(/.*|$)", path)  # Git Bash /c/...
-    if drive:
-        return f"{drive.group(1)}:{drive.group(2) or '/'}"
-    if path.startswith(("/", "\\")):
-        return None
-    if re.match(r"^[A-Za-z]:(?![\\/])", path):
-        return None
-    return path
-
-
-def _strictly_inside(child: str, root: str) -> bool:
-    child, root = os.path.normcase(child), os.path.normcase(root)
-    try:
-        return child != root and os.path.commonpath([child, root]) == root
-    except ValueError:
+def _is_denied_path(target: str) -> bool:
+    path = re.sub(r"/{2,}", "/", target.replace("\\", "/"))
+    if not path:
         return False
-
-
-def _git_root(directory: str) -> str | None:
-    """Repository containing `directory`. A repository rooted at home or a filesystem root does not count."""
-    native = _native_path(directory) if directory else None
-    if not native or not os.path.isabs(native) or not os.path.isdir(native):
-        return None
-    current = os.path.realpath(native)
-    home = os.path.normcase(os.path.realpath(os.path.expanduser("~")))
-    while True:
-        parent = os.path.dirname(current)
-        if os.path.exists(os.path.join(current, ".git")):
-            return None if parent == current or os.path.normcase(current) == home else current
-        if parent == current:
-            return None
-        current = parent
-
-
-class Workspace(NamedTuple):
-    """What a delete target is judged against. `root` never moves, even when the command changes directory."""
-
-    root: str | None  # repository of the initial working directory
-    cwd: str | None  # initial working directory (realpath)
-    candidates: list[str] | None  # directories later commands may run in; None once that is unknown
-    temp_reassigned: bool = False  # the command changes TEMP/TMP, so this process cannot expand them
-    posix_rm: bool = False  # the delete is written as a POSIX `rm`, where Git Bash maps /tmp to %TEMP%
-
-
-def _workspace(cwd: str | None, temp_reassigned: bool = False) -> Workspace:
-    native = _native_path(cwd) if cwd else None
-    if not native or not os.path.isabs(native) or not os.path.isdir(native):
-        return Workspace(None, None, None, temp_reassigned)
-    real = os.path.realpath(native)
-    return Workspace(_git_root(cwd), real, [real], temp_reassigned)
-
-
-def _expands_or_leaves_filesystem(path: str) -> bool:
-    """`%VAR%` references and provider paths (HKCU:, Env:, Registry::) are not local relative paths."""
-    return re.search(r"%[^%]*%", path) is not None or ":" in re.sub(r"^[A-Za-z]:(?=[\\/])", "", path)
-
-
-def _covers(target: str, directory: str) -> bool:
-    return os.path.normcase(target) == os.path.normcase(directory) or _strictly_inside(directory, target)
-
-
-def _protected(ws: Workspace) -> list[str]:
-    """Directories that must survive: deleting one of them, or an ancestor, is never exempt."""
-    return [d for d in (ws.root, ws.cwd, *(ws.candidates or [])) if d]
-
-
-def _temp_child(path: str, ws: Workspace) -> bool | None:
-    """True/False for a path under an OS temp directory (safe or not); None when it is not a temp path."""
-    marker = re.match(r"<(TEMP|TMP)>", path)
-    if marker:
-        root, rest = os.environ.get(marker.group(1), ""), path[marker.end() :]
-        if ws.temp_reassigned or not os.path.isabs(root):
-            return False
-    else:
-        match = re.match(r"^(/tmp|/var/tmp|(?i:(?:[A-Z]:|/[A-Z])/Users/[^/]+/AppData/Local/Temp))(?:/(.*))?$", path)
-        if not match:
-            return None
-        root, rest = match.group(1), match.group(2) or ""
-    parts = [p for p in rest.split("/") if p]
-    if not parts or any(p in (".", "..") or _is_git_component(p) for p in parts):
-        return False
-    if marker:
-        native_root = root
-    elif os.name == "nt" and root == "/tmp":  # Git Bash mounts /tmp on %TEMP%; other shells do not
-        native_root = os.environ.get("TEMP") if ws.posix_rm else None
-    else:
-        native_root = _native_path(root)
-    if not native_root:
-        return False  # containment cannot be verified on this OS
-    resolved = os.path.realpath(os.path.join(native_root, *parts))
-    if not _strictly_inside(resolved, os.path.realpath(native_root)):
-        return False
-    return not any(_covers(resolved, d) for d in _protected(ws))
-
-
-def _safe_target(token: str, escaped: bool, ws: Workspace) -> bool:
-    variable = TEMP_VARIABLE.match(token)
-    checked = token
-    if variable:
-        checked = token[variable.end() :]
-        token = f"<{(variable.group(1) or variable.group(2)).upper()}>{checked}"
-    if not checked or UNPROVABLE_CHARS.search(checked) or _expands_or_leaves_filesystem(checked):
-        return False
-    if token.startswith(("~", "-", "\\\\", "//")):
-        return False
-    path = token.replace("\\", "/")
-    parts = path.rstrip("/").split("/")
-    if parts[-1] in ("", ".", "..") or any(_is_git_component(p) for p in parts):
-        return False
-    if escaped:  # a POSIX shell drops unquoted backslashes; that reading must not turn into something dangerous
-        bare = token.replace("\\", "")
-        if bare.startswith("/") and not path.startswith("/"):
-            return False
-        if any(p in (".", "..") or _is_git_component(p) for p in bare.split("/")):
-            return False
-    temp = _temp_child(path, ws)
-    if temp is not None:
-        return temp
-    native = _native_path(path)
-    if native is None or ws.root is None or not ws.candidates:
-        return False
-    for cwd in ws.candidates:
-        if not _covers(ws.root, cwd):  # the command may have left the repository
-            return False
-        joined = os.path.join(cwd, native)
-        for resolved in (os.path.normpath(joined), os.path.realpath(joined)):
-            if not _strictly_inside(resolved, ws.root) or any(_covers(resolved, d) for d in _protected(ws)):
-                return False
-            if any(_is_git_component(p) for p in os.path.relpath(resolved, ws.root).split(os.sep)):
-                return False
-    return True
-
-
-def _delete_flags(args: list[tuple[str, bool]]) -> tuple[bool, bool, bool, list[tuple[str, bool]]]:
-    """(recursive, force, only_known_flags, targets) for rm / Remove-Item style arguments."""
-    recursive = force = end_of_flags = False
-    known = True
-    targets: list[tuple[str, bool]] = []
-    for value, escaped in args:
-        name = value[1:].lower()
-        if end_of_flags or not value.startswith("-"):
-            targets.append((value, escaped))
-        elif value == "--":
-            end_of_flags = True
-        elif name and "recurse".startswith(name):
-            recursive = True
-        elif len(name) > 1 and "force".startswith(name):
-            force = True
-        elif value in ("--recursive", "--force"):
-            recursive, force = recursive or value == "--recursive", force or value == "--force"
-        elif re.fullmatch(r"-[rRfvdiI]+", value):
-            recursive, force = recursive or "r" in name, force or "f" in name
-        elif name not in ("path", "literalpath", "verbose", "-verbose", "-one-file-system"):
-            known = False
-    return recursive, force, known, targets
-
-
-def _is_recursive_force(segment: str) -> bool:
-    """Flag spellings the regex rules miss, such as `rm -v -rf` or `Remove-Item -Force -Recurse`."""
-    match = DELETE_COMMAND.match(segment)
-    if not match:
-        return False
-    rest = HARMLESS_SUFFIX.sub(" ", match.group(2))
-    tokens = _tokenize(rest)
-    if tokens is None:
-        tokens = [(word, False) for word in rest.split()]
-    recursive, force, _, _ = _delete_flags(tokens)
-    return recursive and force
-
-
-def _is_safe_delete(segment: str, ws: Workspace | None) -> bool:
-    match = DELETE_COMMAND.match(segment)
-    if ws is None or not match or segment.lower().startswith("sudo") or segment.endswith(","):
-        return False
-    tokens = _tokenize(HARMLESS_SUFFIX.sub(" ", match.group(2)))
-    if tokens is None:
-        return False
-    _, _, known, targets = _delete_flags(tokens)
-    unix_flags = all(v.startswith("--") or re.fullmatch(r"-[rRfvdiI]+", v) for v, _ in tokens if v.startswith("-"))
-    ws = ws._replace(posix_rm=match.group(1) == "rm" and unix_flags)
-    return known and bool(targets) and all(_safe_target(value, escaped, ws) for value, escaped in targets)
-
-
-def _follow_cd(segment: str, ws: Workspace) -> Workspace:
-    """Every directory later commands may run in. A `cd` can fail, so earlier candidates are kept."""
-    match = CD_COMMAND.match(segment)
-    if ws.candidates is None:
-        return ws
-    unknown = ws._replace(candidates=None)
-    if not match:  # popd, `cd..`, eval "cd x", sudo cd ...: a directory change that cannot be followed
-        mentioned = DIRECTORY_VERB.search(segment) and not DELETE_COMMAND.match(segment) and not _is_data_command(segment)
-        return unknown if mentioned else ws
-    tokens = _tokenize(HARMLESS_SUFFIX.sub(" ", match.group(1)))
-    values = [v for v, _ in tokens or [] if v.lower() not in ("--", "-path", "-literalpath", "/d")]
-    if len(values) != 1:
-        return unknown
-    value = values[0].rstrip(")}")
-    if value.startswith(("-", "~")) or UNPROVABLE_CHARS.search(value) or _expands_or_leaves_filesystem(value):
-        return unknown
-    target = _native_path(value.replace("\\", "/"))
-    if target is None or len(ws.candidates) > 8:
-        return unknown
-    moved = [os.path.realpath(os.path.join(c, target)) for c in ws.candidates]
-    if not os.path.isdir(moved[0]):
-        return unknown
-    return ws._replace(candidates=ws.candidates + [m for m in moved if m not in ws.candidates])
-
-
-# --- Heredocs and multi-line literals --------------------------------------------------------------------------------
-# Only top-level local commands may be exempt. Text inside a heredoc or a multi-line literal is either provably inert
-# (ignored by the delete rules) or judged with no exemption, because it may run remotely or later.
-
-DATA_COMMANDS = {"cat", "tee", "echo", "printf", "write-output", "write-host"}
-FILE_WRITERS = {"tee", "set-content", "add-content", "out-file"}
-DOCUMENT_SUFFIXES = (".md", ".txt", ".rst", ".log")
-REMOTE_EXECUTION = re.compile(r"(?i)(?<![\w.-])(?:Invoke-Command|icm|Enter-PSSession)(?![\w.-])")
-TEXT_MAY_EXECUTE = re.compile(
-    r"(?i)\|\s*(?:\S*/)?(?:(?:ba|z|da|k)?sh|ssh|wsl|pwsh|powershell|iex|xargs|python3?|py|node|perl|ruby|docker|kubectl|sudo)(?![\w.-])"
-    r"|(?<![\w.-])(?:eval|iex|Invoke-Expression|source)(?![\w.-])"
-    r"|(?<![\w.-])exec\s+\d?>"
-    r"|(?:[)}]|(?<![\w.-])(?:done|fi|esac))\s*\d?(?:>|\|(?!\|))"  # a whole group redirected or piped
-)
-HEREDOC_OPEN = re.compile(r"<<(-?)[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\3(?=[\s;&|<>()]|$)")
-REDIRECT = re.compile(r"\d?&?>>?\|?\s*(&\d|\"[^\"]*\"|'[^']*'|[^\s;&|()<>\"']+)")
-
-
-def _command_name(command: str) -> str:
-    words = command.split()
-    while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
-        words = words[1:]
-    return words[0].rsplit("/", 1)[-1].lower() if words else ""
-
-
-def _is_data_command(command: str) -> bool:
-    name = _command_name(command)
-    if name == "git":
-        return re.search(r"git(?:\s+-[Cc]\s+\S+)*\s+(?:commit|tag|notes)(?=\s|$)", command) is not None
-    if name in ("gh", "glab"):  # other subcommands (codespace ssh, aliases) can run the text
-        return re.search(r"(?:gh|glab)\s+(?:pr|mr|issue|release)(?=\s|$)", command) is not None
-    return name in DATA_COMMANDS
-
-
-def _variable_only_used_as_data(name: str, script: str, span: tuple[int, int]) -> bool:
-    rest = script[: span[0]] + script[span[1] :]
-    reference = re.compile(rf"\$(?:\{{)?{re.escape(name)}(?!\w)(?!\s*=(?!=))")
-    for line in rest.splitlines():
-        for segment in _split_shell_segments(line):
-            if reference.search(segment) and (">" in segment or not _is_data_command(segment.strip())):
-                return False
-    return True
-
-
-def _is_inert(script: str, owners: list[str], trailer: str, follows: bool, span: tuple[int, int], *, here: bool = False) -> bool:
-    """`owners` are the commands receiving the text, outermost first; `trailer` is the rest of the closing line."""
-    for depth, owner in enumerate(owners):
-        owner = owner.strip()
-        assigned = re.fullmatch(r"(?:([A-Za-z_]\w*)=|\$(\w+)\s*=)", owner)
-        if assigned:
-            if not _variable_only_used_as_data(assigned.group(1) or assigned.group(2), script, span):
-                return False
-        elif not (_is_data_command(owner) or (here and not owner and depth == len(owners) - 1 == 0)):
-            return False
-        if "`" in owner:
-            return False
-    files = [t.strip("'\"") for t in REDIRECT.findall(" ".join(owners) + " " + trailer)]
-    parts = re.split(r"(&&|\|\||;|\||&(?!\d))", REDIRECT.sub(" ", trailer))
-    consumers = [parts[k + 1].strip(" )\"'\r") for k in range(1, len(parts) - 1, 2) if parts[k] == "|"]
-    for command in [*owners, *consumers]:
-        name = _command_name(command)
-        if name in FILE_WRITERS:
-            words = REDIRECT.sub(" ", command).split()
-            files += [w.strip("'\"") for w in words[1:] if not w.startswith(("-", "<"))]
-    if any(c and not (_is_data_command(c) or _command_name(c) in FILE_WRITERS) for c in consumers):
-        return False
-    files = [f for f in files if not f.startswith("&") and f.lower() not in ("/dev/null", "$null", "nul")]
-    if not files:
+    # HKCU:, Env:, Registry:: (only as the prefix of the target)
+    if re.match(r"[A-Za-z]{2,}[\w.]*:|(?:Microsoft\.PowerShell\.\w+/)?[A-Za-z][\w.-]*::", path):
         return True
-    # A written file can be run later, so only a document that nothing follows is inert.
-    chained = any(parts[k] != "|" and parts[k + 1].strip() for k in range(1, len(parts) - 1, 2))
-    return not follows and not chained and all(f.lower().endswith(DOCUMENT_SUFFIXES) for f in files)
+    if WINDOWS_VARIABLE.match(path) or any(_is_git_component(p) for p in path.split("/")):
+        return True
+    path = TEMP_PREFIX.sub("<temp>", HOME_PREFIX.sub("<home>", path)).rstrip("/") or "/"
+    if path.rsplit("/", 1)[-1] in WILDCARDS:
+        return True
+    path = posixpath.normpath(path)
+    if path in ("/", ".", "<home>", "<temp>") or re.fullmatch(r"\.\.(?:/\.\.)*|<home>[^/]+", path):
+        return True
+    rest = VARIABLE.sub("", path)
+    if rest != path and rest.strip("/") in WILDCARDS | {"", ".", ".."}:  # an empty variable widens the target
+        return True
+    drive = re.match(r"(?i)(?:/mnt/[a-z]|/[a-z]|[a-z]:)(?=/|$)", path)
+    if drive:
+        parts = [p.rstrip(". ").lower() for p in path[drive.end() :].split("/") if p]
+        if not parts or parts[0] in WINDOWS_SYSTEM_DIRS:
+            return True
+        return parts[0] == "users" and (len(parts) <= 2 or parts[2:] == ["appdata", "local", "temp"])
+    if not path.startswith("/"):
+        return False
+    parts = path[1:].split("/")
+    if parts[0] in SYSTEM_DIRS:
+        return True
+    if parts[0] == "var":
+        return not (parts[1:2] == ["tmp"] and len(parts) > 2)
+    return (parts[0] in ("home", "Users") and len(parts) <= 2) or parts == ["tmp"]
 
 
-def _scan_regions(script: str) -> list[tuple[int, int, bool]] | None:
-    """(start, end, inert) for heredoc bodies and multi-line literals; None when the quoting cannot be followed."""
-    regions: list[tuple[int, int, bool]] = []
-    pending: list[tuple[str, bool, bool, list[str], str]] = []  # delimiter, dash, quoted, owners, rest of line
-    stack: list[list] = [["code", 0, 0, 0]]  # [kind, segment start or quote start, paren depth, opening position]
-    i, n = 0, len(script)
+def _expand_braces(target: str) -> list[str]:
+    match = re.search(r"(?<!\$)\{([^{}]*,[^{}]*)\}", target)
+    if not match:
+        return [target]
+    head, tail = target[: match.start()], target[match.end() :]
+    return [t for option in match.group(1).split(",") for t in _expand_braces(head + option + tail)]
 
-    def owners_at(position: int) -> list[str]:
-        found = []
-        for depth, frame in enumerate(stack):
-            if frame[0] == "code":
-                end = stack[depth + 1][3] if depth + 1 < len(stack) else position
-                found.append(script[frame[1] : end])
-        return found
 
-    def literal(start: int, end: int, double: bool) -> None:
-        body = script[start + 1 : end]
-        if "\n" not in body:
-            return
-        newline = script.find("\n", end)
-        newline = n if newline < 0 else newline
-        span = (start + 1, end + 1)
-        substitutes = double and ("$(" in body or "`" in body or '\\"' in body)
-        inert = not substitutes and _is_inert(
-            script, owners_at(start), script[end + 1 : newline], bool(script[newline:].strip()), span
-        )
-        regions.append((*span, inert))
+def _is_denied_target(target: str) -> bool:
+    for candidate in _expand_braces(target):
+        if _is_denied_path(candidate):
+            return True
+        # A POSIX shell drops unquoted backslashes (`\.git`, `\/etc`).
+        windows = re.match(r"(?i)[a-z]:|%|\$env:", candidate)
+        if "\\" in candidate and not windows and _is_denied_path(candidate.replace("\\", "")):
+            return True
+    return False
 
-    while i < n:
-        ch, frame = script[i], stack[-1]
-        if frame[0] in ("sq", "ansi"):
-            if ch == "\\" and frame[0] == "ansi":  # $'...' honours backslash escapes
-                i += 2
+
+PS_PARAMETERS = (
+    "recurse", "force", "path", "literalpath", "confirm", "whatif", "debug", "filter", "include", "exclude", "erroraction", "errorvariable", "ea", "warningaction", "warningvariable",
+    "informationaction", "informationvariable", "progressaction", "pipelinevariable", "outvariable", "verbose",
+)
+
+
+def _is_denied_delete(verb: str, args: list[str], sudo: bool) -> bool:
+    """`args` follow the delete verb."""
+    recursive = force = end_of_flags = skip = False
+    targets: list[str] = []
+    for word in args:
+        if skip:
+            skip = False
+        elif word in (">", "<"):
+            skip = True
+        elif end_of_flags or not word.startswith("-"):
+            targets.append(word)
+        elif word == "--":
+            end_of_flags = True
+        else:
+            name, colon, value = word.lstrip("-").partition(":")
+            name = name.lower()
+            if value and name and ("path".startswith(name) or "literalpath".startswith(name) or name in ("lp", "pspath")):
+                targets.append(value)
+            short = word if re.fullmatch(r"-[rRfvdiI]+", word) else ""
+            # `rm -rfx`: any letter cluster, unless it spells a PowerShell parameter (`rm` is also its alias).
+            if verb == "rm" and re.fullmatch(r"-[A-Za-z]+", word) and not any(p.startswith(name) for p in PS_PARAMETERS):
+                short = word
+            recursive = recursive or "r" in short.lower() or name == "recursive" or (name != "" and "recurse".startswith(name))
+            force = force or "f" in short or (name != "" and "force".startswith(name))
+            skip = not colon and name in ("erroraction", "ea", "include", "exclude", "filter")  # value is the next word
+    return recursive and force and (sudo or any(_is_denied_target(t) for t in targets))
+
+
+def _has_denied_delete(script: str, sudo: bool = False) -> bool:
+    script = re.sub(r"(?<=\s)[\\`]\r?\n", " ", re.sub(r",[ \t]*\r?\n", ",", script))  # line continuations
+    segments: list = []
+    _lex(script, 0, segments)
+    for words, bodies in segments:
+        if bodies and not _is_inert(words, segments):  # judge executed text whole and line by line
+            for body in bodies:
+                lines = body.splitlines()
+                if any(_has_denied_delete(t, sudo) for t in ([body, *lines] if len(lines) > 1 else lines)):
+                    return True
+        command = _command(words)
+        if not command:
+            continue
+        name, elevated = _name(command[0]), sudo
+        if name in RUNNERS:
+            elevated = sudo or name in ("sudo", "doas") or "sudo" in command
+            if any(_has_denied_delete(a, elevated) for a in command[1:] if re.search(r"\s", a) and "\n" not in a):
+                return True
+            verb = next((k for k in range(1, len(command)) if _name(command[k]) in DELETE_VERBS), None)
+            if verb is None:
                 continue
-            if ch == "'":
-                stack.pop()
-                literal(frame[1], i, False)
-            i += 1
-            continue
-        if ch == "\\":
-            i += 2
-            continue
-        if ch == "$" and script[i + 1 : i + 2] == "(":
-            stack.append(["code", i + 2, 1, i])
-            i += 2
-            continue
-        if frame[0] == "dq":
-            if ch == '"':
-                stack.pop()
-                literal(frame[1], i, True)
-            i += 1
-            continue
-        if ch == "@" and script[i + 1 : i + 2] in ("'", '"') and script[i + 2 : i + 4].lstrip("\r").startswith("\n"):
-            quote = script[i + 1]
-            end = script.find("\n" + quote + "@", i + 2)
-            if end < 0:
-                return None
-            body = script[i + 2 : end]
-            newline = script.find("\n", end + 3)
-            newline = n if newline < 0 else newline
-            span = (i + 2, end + 3)
-            substitutes = quote == '"' and ("$(" in body or "`" in body)
-            inert = not substitutes and _is_inert(
-                script, owners_at(i), script[end + 3 : newline], bool(script[newline:].strip()), span, here=True
-            )
-            regions.append((*span, inert))
-            i = end + 3
-            continue
-        if ch in ("'", '"'):
-            kind = "dq" if ch == '"' else "ansi" if i and script[i - 1] == "$" else "sq"
-            stack.append([kind, i, 0, i])
-        elif ch == "#" and (i == 0 or script[i - 1] in " \t\n;&|("):
-            end = script.find("\n", i)
-            i = n if end < 0 else end
-            continue
-        elif script.startswith(("<(", ">("), i):
-            return None  # process substitution: the text may be executed
-        elif script.startswith("<<<", i):
-            i += 3
-            continue
-        elif script.startswith("<<", i):
-            opened = HEREDOC_OPEN.match(script, i)
-            if not opened:
-                return None
-            end = script.find("\n", opened.end())
-            dash, slash, quote, delimiter = opened.groups()
-            rest = script[opened.end() : n if end < 0 else end]
-            pending.append((delimiter, bool(dash), bool(slash or quote), owners_at(i), rest))
-            i = opened.end()
-            continue
-        elif ch == "\n":
-            i += 1
-            for delimiter, dash, quoted, owners, rest in pending:
-                start = i
-                while True:
-                    if i >= n:
-                        return None  # unterminated
-                    end = script.find("\n", i)
-                    end = n if end < 0 else end
-                    line = script[i:end].rstrip("\r")
-                    stop, i = i, end + 1
-                    if (line.lstrip("\t") if dash else line) == delimiter:
-                        break
-                body, span = script[start:stop], (start, min(i, n))
-                substitutes = not quoted and ("$(" in body or "`" in body)
-                inert = not substitutes and _is_inert(script, owners, rest, bool(script[span[1] :].strip()), span)
-                regions.append((*span, inert))
-            pending = []
-            frame[1] = i
-            continue
-        elif ch in ";&|":
-            frame[1] = i + 1
-        elif ch == "(":
-            frame[2] += 1
-            frame[1] = i + 1
-        elif ch == ")":
-            frame[2] -= 1
-            if frame[2] == 0 and len(stack) > 1:
-                stack.pop()
-        i += 1
-    return None if len(stack) != 1 or pending else regions
+            command, name = command[verb:], _name(command[verb])
+        if name in DELETE_VERBS and _is_denied_delete(name, command[1:], elevated):
+            return True
+    return False
 
 
-def _delete_pieces(script: str) -> list[tuple[str, bool]]:
-    """(text, may_be_exempt) pieces the delete rules read."""
-    if REMOTE_EXECUTION.search(script):
-        return [(line, False) for line in script.splitlines()]
-    regions = _scan_regions(script) if "\n" in script else []
-    if regions is None:
-        return [(line, False) for line in script.splitlines()]
-    visible, last = [], 0
-    for start, end, inert in sorted(regions):
-        if inert and start >= last:
-            visible.append(script[last:start])
-            last = end
-    may_execute = TEXT_MAY_EXECUTE.search("".join(visible) + script[last:]) is not None
-    breaks = {0, len(script)} | {m.end() for m in re.finditer("\n", script)}
-    for start, end, _ in regions:
-        breaks |= {start, end}
-    edges = sorted(breaks)
-    pieces: list[tuple[str, bool]] = []
-    for start, end in zip(edges, edges[1:]):
-        inside = [inert and not may_execute for s, e, inert in regions if s <= start < e]
-        if any(inside):
-            continue
-        before = script[: script.rfind("\n", 0, start) + 1].rstrip()
-        continued = before.endswith(("\\", "`"))  # may belong to the previous line's (remote) command
-        pieces.append((script[start:end].rstrip("\r\n"), not inside and not continued))
-    return pieces
-
-
-def _check_segment(segment: str, ws: Workspace | None = None, *, deletes: bool = True, others: bool = True) -> str | None:
-    stripped = segment.strip()
-    if not stripped:
-        return None
-    if (
-        READONLY_SEARCH_PREFIX.match(stripped)
-        and "$(" not in stripped
-        and "`" not in stripped
-        and "<(" not in stripped
-        and ">(" not in stripped
-    ):
-        return None
-    for label, pattern in RISKY_COMMAND_RULES:
-        is_delete = label in DELETE_LABELS
-        if (deletes if is_delete else others) and pattern.search(stripped):
-            if is_delete and _is_safe_delete(stripped, ws):
-                continue
-            return label
-    if deletes and _is_recursive_force(stripped) and not _is_safe_delete(stripped, ws):
-        return RECURSIVE_DELETE_LABEL
-    return None
-
-
-def check_command(cmd: str, cwd: str | None = None) -> str | None:
-    """Label of the first risky operation in `cmd`. Without `cwd` no workspace delete is exempt."""
+def check_command(cmd: str) -> str | None:
+    """Label of the first risky operation in `cmd`."""
     if not cmd:
         return None
-    # Only the delete rules skip inert text; every other rule still reads the whole command.
     for line in cmd.splitlines():
         for seg in _split_shell_segments(line):
-            hit = _check_segment(seg, deletes=False)
-            if hit:
-                return hit
-    ws = _workspace(cwd, TEMP_REASSIGNED.search(cmd) is not None)
-    if re.search(r"CDPATH\+?=[^\s;&|]", cmd) and DIRECTORY_VERB.search(cmd):
-        ws = ws._replace(candidates=None)  # a non-empty CDPATH can send `cd sub` anywhere
-    for text, may_be_exempt in _delete_pieces(cmd):
-        for seg in _split_shell_segments(text):
-            hit = _check_segment(seg, ws if may_be_exempt else None, others=False)
-            if hit:
-                return hit
-            ws = _follow_cd(seg.strip(), ws)
-    return None
-
-
-def _execution_cwd(payload: dict, tool_args: dict) -> str:
-    """Directory the command will run in: a per-call working directory argument wins over the session cwd."""
-    base = extract_cwd(payload)
-    for key in ("workdir", "Cwd", "cwd", "working_directory", "directory", "dir_path"):
-        value = tool_args.get(key)
-        if isinstance(value, str) and value.strip():
-            value = value.strip()
-            absolute = posixpath.isabs(value) or ntpath.isabs(value)
-            return value if absolute else os.path.join(base, value)
-    return base
+            stripped = seg.strip()
+            if READONLY_SEARCH_PREFIX.match(stripped) and not any(m in stripped for m in ("$(", "`", "<(", ">(")):
+                continue
+            for label, pattern in RISKY_COMMAND_RULES:
+                if pattern.search(stripped):
+                    return label
+    return DELETE_LABEL if _has_denied_delete(cmd) else None
 
 
 def main() -> int:
@@ -676,10 +437,9 @@ def main() -> int:
 
     tool_name, tool_args, _ = extract_tool_info(payload)
     cmd = extract_command(tool_args)
-    cwd = _execution_cwd(payload, tool_args)
-    hit = check_command(cmd, cwd)
+    hit = check_command(cmd)
     for script in ctx_scripts(tool_name, tool_args):  # ctx_execute code / ctx_batch commands run in a shell too
-        hit = hit or check_command(script, cwd)
+        hit = hit or check_command(script)
     if hit:
         reason = (
             f"[risky-ops-guard] High-risk operation detected: {hit}. "
