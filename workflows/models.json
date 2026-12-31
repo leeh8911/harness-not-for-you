@@ -1,9 +1,4 @@
 {
-  "codexSol": {
-    "instanceId": "codex",
-    "model": "gpt-6.2-sol",
-    "options": [{ "id": "reasoningEffort", "value": "medium" }]
-  },
   "codexAstra": {
     "instanceId": "codex",
     "model": "gpt-6.3-astra",

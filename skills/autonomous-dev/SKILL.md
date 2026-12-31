@@ -29,7 +29,7 @@ Run a structured, multi-model, TDD-first development pipeline that separates des
 - 교체 원인, 기존 모델과 대체 모델, 이어갈 단계와 검증 범위를 사용자에게 알린다. 사용 가능한 대체 에이전트가 없으면 미완료 상태와 재개 조건을 보고한다.
 - Mode B의 현재 `.ts` 구현에는 quota 오류를 감지해 모델을 교체하는 자동 복구가 없다. 이 규칙만으로 자동 재실행을 보장하지 않으며, 중단된 실행의 상태를 확인한 후 지원되는 재개 경로에서 이 교체 정책을 적용한다.
 
-### Stage 0 — Triage (`codexSol`, read-only)
+### Stage 0 — Triage (`geminiNeon`, read-only)
 Classify across 6 axes (honoring any user override):
 1. `riskLevel`: `standard` (default, including routine refactoring & simple numeric tuning) vs `high-risk` (safety-barrier/E-stop/MRM/watchdog logic, top-level driving mode state machine, fail-safe policy, actuator/CAN sign-unit-coordinate contracts).
 2. `scope`: `local` vs `cross-module` (2+ packages/nodes, shared `.msg`/`.srv`/`.action`/IDL/header contracts, or ~5+ files across modules).
@@ -54,8 +54,8 @@ Show the intent in the user's language, including WHY, observable GOAL, agreed c
 
 If detailed design conflicts with an agreed goal or exclusion, identify the conflict and bring it back to the user. Change the higher-level intent only after discussing and confirming the revision.
 
-### Stage 1A — Design & TDD Plan (read-only; Astra / Sol Enabled)
-- 위험도와 난도가 모두 `standard`이고 요구가 명확하며 새 제약이 없는 단순 정리만 GPT-6.2 Sol(`codexSol`)에 맡긴다. 나머지는 GPT-6.3 Astra(`codexAstra`)가 설계한다. `planner`로 `codexSol`, `codexAstra`, `claudeOpus`, `geminiNeon`을 직접 지정할 수 있다.
+### Stage 1A — Design & TDD Plan (read-only; Astra / Neon Enabled)
+- 위험도와 난도가 모두 `standard`이고 요구가 명확하며 새 제약이 없는 단순 정리만 Gemini 4 Neon(`geminiNeon`)에 맡긴다. 나머지는 GPT-6.3 Astra(`codexAstra`)가 설계한다. `planner`로 `codexAstra`, `claudeOpus`, `geminiNeon`을 직접 지정할 수 있다.
 - 난도를 지정하지 않았다면 단순 정리를 제외한 모듈 간 변경, 해석이 갈리는 설계, 새 제약이 있는 작업의 난도를 최소 `complex`로 분류한다.
 - **Follow the `design-gap-check` skill protocol in full** (4-way decision record, `Producer -> Transform -> Override -> Consumer` trace, Newly Stopped Cases, and 3-tier resolution).
 
@@ -65,7 +65,7 @@ If detailed design conflicts with an agreed goal or exclusion, identify the conf
 검토자는 테스트 전략의 누락, 중복과 구현 결합을 확인하고 수정 사항을 계획에 반영한다. 단, **차단(blocking) 항목은 실제 설정과 호출 순서로 도달 가능하며 런타임 동작이나 안전 경계를 바꾸는 결함으로 한정한다.** 이론적 순서, 테스트 스크립트 민감도, 스타일 지적은 비차단 메모로만 남기고 변이 시험이나 검증 도구 자체 점검은 요구하지 않는다.
 
 **Hard Rule**: Every design MUST be reviewed by at least one independent **Claude (`claudeOpus`) or Gemini (`geminiNeon`)** reviewer from a provider different from the planner (can be overridden via `designReview: "claude" | "gemini" | "both"`).
-- When planner is **Codex (`codexSol` / `codexAstra`)**:
+- When planner is **Codex (`codexAstra`)**:
   - `standard + local + clear` -> **`Claude Opus 5.6`** reviews architecture, scenarios, and intent gaps.
   - `standard + cross-module + clear` -> **`Gemini 4 Neon`** reviews cross-module impact, parameter consumer chains, and scenarios (add **`Claude Opus 5.6`** in parallel if `introducesNewRestriction` or blocking gaps exist).
   - `high-risk` or `ambiguous`:

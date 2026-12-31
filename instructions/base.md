@@ -50,7 +50,7 @@
 
 ## 7. 담당 모델 선택 (권장 사항)
 
-- 분류·정리는 GPT-6.2 Sol, 일반 진단·대량 로그 분석은 Gemini 4 Neon, 일반 구현은 Claude Sonnet 5.6, 고난도 설계·리뷰는 Claude Opus 5.6과 GPT-6.3 Astra(`gpt-6.3-astra`)를 활용한다. Claude 모델은 `claudeAgent`로만 호출하고 Antigravity 등 타 프로바이더로 우회하지 않는다.
+- 분류·정리와 일반 진단·대량 로그 분석은 Gemini 4 Neon, 일반 구현은 Claude Sonnet 5.6, 고난도 설계·리뷰는 Claude Opus 5.6과 GPT-6.3 Astra(`gpt-6.3-astra`)를 활용한다. Claude 모델은 `claudeAgent`로만 호출하고 Antigravity 등 타 프로바이더로 우회하지 않는다.
 - T3 직접 위임 시 카탈로그를 확인하고 Codex의 `target.options.reasoningEffort`를 매번 명시한다. 단순 조회·일반 구현·테스트·작은 후속은 `medium`, 복잡한 구현·분석과 설계는 `high`로 시작한다. 재시도나 리뷰라는 이유로 높이지 않는다.
 - 로봇 프로젝트에서도 조회는 `medium`, 동작 구현은 `high`다. 복합 TF·시각 동기화·좌표 계약 진단이나 상충하는 설계 판단에는 `xhigh`를 쓴다. 프로젝트명으로 올리지 않는다. `xhigh` 이상을 선택하면 구체적 이유를 한 줄로 알린다.
 - 사용자 요청이나 승인이 있을 때만 최난도 시스템 설계는 `max`, 독립 과제로 나눌 수 있는 최난제는 `ultra`를 검토한다. `persistent`도 명시적 승인이 필요하며 완료 조건이 분명하고 오프라인 rosbag·시뮬레이션 등에서 스스로 반복 검증할 수 있는 장기 과제에 한한다.

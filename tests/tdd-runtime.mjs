@@ -28,7 +28,7 @@ runInNewContext(run, { T3, Effect, Schema, process }, { importModuleDynamically:
 
 const execution = entry({ project: "test", task: "return 2", autoApprovePlan: true, testCommand });
 const results = {
-  "triage-sol": { worktreePath, difficulty: "standard", riskLevel: "standard", scope: "local",
+  "triage-neon": { worktreePath, difficulty: "standard", riskLevel: "standard", scope: "local",
     specClarity: "clear", riskReasons: [], scopeReasons: [], relevantFiles: [], missingConstraints: [] },
   "plan-astra": { summary: "return 2", testCommand, definitionOfDone: [], outOfScopeFollowUps: [],
     blockingQuestions: [], assumptions: [], newlyStoppedCases: [], verificationScenarios: [],
